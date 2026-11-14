@@ -319,7 +319,9 @@ test("thread: a forced start is allowed only for the session that owns the contr
 
   const other = ratchet(dir, ["hook"], event("ses-other"));
   assert.equal(other.status, 2);
-  assert.match(other.stderr, /abandon another thread/);
+  assert.match(other.stderr, /--force would abandon contract/);
+  assert.match(other.stderr, /ratchet abandon --run/);
+  assert.match(other.stderr, /ratchet task bind --session ses-other/);
 });
 
 test("thread: a manual check names an ambiguous session-bound current contract", (t) => {

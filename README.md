@@ -235,7 +235,7 @@ ratchet amend --reason "added assertions for the retry path"
 ratchet amend --brief --reason "clarified the rollback constraint"
 ```
 
-The amendment stores the old hash, the new hash, the changed files, and the reason in the contract. A requirements brief locked with `--require-brief` uses the same rule through `--brief`. The refusal still happens by default: an agent cannot weaken a check silently. If the task is wrong, close it without claiming success with `ratchet abandon --reason "..."`. `ratchet task start --force` replaces a live contract the caller owns (a manual contract, or the caller's own `--session`) and records the old one as abandoned. It never abandons another session's contract.
+The amendment stores the old hash, the new hash, the changed files, and the reason in the contract. A requirements brief locked with `--require-brief` uses the same rule through `--brief`. The refusal still happens by default: an agent cannot weaken a check silently. If the task is wrong, close it without claiming success with `ratchet abandon --reason "..."`. `ratchet task start --force` replaces a live contract the caller owns (a manual contract, or the caller's own `--session`) and records the old one as abandoned. It never abandons another session's contract: the denial names the contract, its root, its owner, and the exact `abandon` command, and a session also gets the `bind` command.
 
 A hard rule blocked a legitimate operation? A human can approve one for the live contract, on the record:
 
