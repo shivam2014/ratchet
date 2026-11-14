@@ -992,7 +992,7 @@ function commandTask(args) {
     deny,
     gates,
     maxFiles: Number(args.one("max-files", config.defaults?.maxFiles ?? 12)),
-    maxWrites: Number(args.one("max-writes", config.defaults?.maxWrites ?? 60)),
+    maxWrites: Number(args.one("max-writes", config.defaults?.maxWrites ?? 120)),
     verify,
     checkSurface: lockCheckSurface(root, verify),
   });
@@ -1757,7 +1757,7 @@ function contractForRun(root, args, command) {
     deny: [...new Set([...splitGlobs(config.defaults?.deny ?? []), ...splitGlobs(auto.deny ?? [])])],
     gates: [...(config.gates ?? []), ...(auto.gates ?? [])],
     maxFiles: Number(args.one("max-files", auto.maxFiles ?? config.defaults?.maxFiles ?? 12)),
-    maxWrites: Number(args.one("max-writes", auto.maxWrites ?? config.defaults?.maxWrites ?? 60)),
+    maxWrites: Number(args.one("max-writes", auto.maxWrites ?? config.defaults?.maxWrites ?? 120)),
     verify,
     checkSurface: lockCheckSurface(root, verify),
   });
