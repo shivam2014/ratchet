@@ -220,6 +220,14 @@ ratchet task escalate --max-writes 200 --reason "two more test files than planne
 
 The contract records the old value, the new value, and the reason; `done` reports it. `escalate` only raises, and only the lead session can call it. A worker that needs more budget asks its lead.
 
+When the task genuinely needs one more directory, widen the live contract instead of starting a parallel run:
+
+```bash
+ratchet task rescope --add "adapters/**" --reason "commit the adapter change"
+```
+
+The run, base, event log, and certificate stay the same, so observed paths keep their attribution. `done` reports `rescoped: ...` and `result.json` records the scope before and after. Scope is add-only; a role or base change still needs a new contract.
+
 Tests written inside a task change the check surface, so `check` and `done` refuse until you accept the change on the record:
 
 ```bash
@@ -319,6 +327,8 @@ ratchet task start --role deploy --goal "ship main" --verify "gh run watch"
 
 A code contract may also push once `ratchet check` passed and every changed path is in scope; the deny reason names whichever of the two is missing.
 
+Pin the deploy run in the verify command. A bare `gh run watch` attaches to the most recent run on the branch and can watch an unrelated workflow (a docs build); use `gh run watch <run-id> --exit-status` or a workflow-specific check.
+
 `ratchet install` with no scope flag updates every location that already carries that harness's ratchet files: a user copy and a project copy converge in one command. `--user` and `--project` remain narrow filters; a user-only install warns when an older project copy still exists. OpenCode loads both copies, so a half-updated pair leaves the old root resolution shadowing the new one. `--dry-run` prints the plan without writing. Omit `--harness` in a terminal and Ratchet prompts with the harnesses it detected. `ratchet uninstall --harness ...` reverses only what the manifest says it installed.
 
 ## Commands
@@ -335,6 +345,7 @@ A code contract may also push once `ratchet check` passed and every changed path
 | `ratchet task status` | Show scope, budgets, check state, and session (`--session <id>` resolves the thread's contract) |
 | `ratchet task bind` | Attach a worker `--session` to the lead's contract (`--run <id>` or `--lead <session-id>`); the worker inherits the boundary |
 | `ratchet task escalate` | Raise a live contract's `--max-files`/`--max-writes` on the record (`--reason` required); lead session only, upward only |
+| `ratchet task rescope` | Add write scope to a live contract on the record (`--add`, `--reason`); lead-only, keeps the same run, base, and observed paths |
 | `ratchet prompt` | Render the contract brief to inject into a system prompt (`--session <id>`) |
 | `ratchet guard` | Enforce one normalised tool event from stdin |
 | `ratchet check` | Run the contract's verification commands, then the configured architecture boundary; save evidence (`--session <id>`) |

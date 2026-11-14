@@ -525,6 +525,12 @@ function escalations(contract) {
   return count ? `  (escalated ${count}x)` : "";
 }
 
+/** "  (rescoped 2x)" when a contract's write scope moved. */
+function rescopes(contract) {
+  const count = (contract.scopeAmendments ?? []).length;
+  return count ? `  (rescoped ${count}x)` : "";
+}
+
 /**
  * Destructive commands act as the contract's lead. A worker alias inherits the
  * boundary for guard and check purposes, but it cannot close or amend the
@@ -656,6 +662,50 @@ function commandTaskEscalate(root, args, sessionId) {
 }
 
 /**
+ * Widen a live contract's write scope on the record. The run, base, event log,
+ * and certificate stay the same, so observed writes keep their attribution; a
+ * successor would split all four. Add-only: narrowing after writes would hide
+ * work the certificate already covers.
+ */
+function commandTaskRescope(root, args, sessionId) {
+  const contract = requireContract(root, sessionId);
+  assertLeadOwner(contract, sessionId, "rescope");
+  if (contract.readOnly) {
+    fail(`contract ${contract.id} is read-only; scope does not widen it. Start a new contract.`);
+  }
+  const reason = String(args.one("reason", "")).trim();
+  if (!reason) {
+    fail('rescope needs --reason "..." so the audit trail records why the scope moved');
+  }
+  for (const value of args.all("add")) {
+    if (/\s/.test(String(value).trim()) && !String(value).includes(",")) {
+      fail('--add takes one glob per flag. Repeat --add, or separate globs with commas: --add "src/**,tests/**"');
+    }
+  }
+  const candidates = splitGlobs(args.all("add")).map((value) => normaliseScope(root, value, "--add"));
+  if (!candidates.length) fail('rescope needs --add "glob" (repeat --add for more than one)');
+
+  const from = [...(contract.scope ?? [])];
+  const added = [...new Set(candidates)].filter((glob) => !from.includes(glob));
+  if (!added.length) {
+    out(`no scope change: ${from.join(", ") || "(none)"} already covers ${candidates.join(", ")}`);
+    return;
+  }
+
+  const to = [...from, ...added];
+  const amendment = { at: new Date().toISOString(), reason, added, from, to };
+  contract.scope = to;
+  contract.scopeAmendments = [...(contract.scopeAmendments ?? []), amendment];
+  saveContract(root, contract);
+
+  out(`RESCOPED  ${contract.id}`);
+  out(`reason:   ${reason}`);
+  out(`scope:    ${from.join(", ") || "(none)"} -> ${to.join(", ")}`);
+  out(`record:   ${contract.scopeAmendments.length} scope amendment(s); same run, current unchanged`);
+  out("next:     retry the denied write");
+}
+
+/**
  * User-scope state lives at $HOME/.ratchet. It is explicit: `task start --user`
  * creates it, and a nested repo's .ratchet still wins for paths inside that
  * repo because the adapter walks up from the target.
@@ -677,14 +727,17 @@ function ensureUserState(root) {
 }
 
 /** Scope globs are repo-relative. Accept ~/ and absolute forms inside the root. */
-function normaliseScope(root, value) {
+function normaliseScope(root, value, flag = "--scope") {
   let text = String(value).replaceAll("\\", "/");
   if (text === "~") text = root;
   else if (text.startsWith("~/")) text = path.join(root, text.slice(2));
+  // Scope globs are repo-relative. `..` in any position would escape the root,
+  // whether the glob is absolute or written as `../x`.
+  if (text.split("/").includes("..")) fail(`${flag} ${value} is outside ${root}`);
   if (path.isAbsolute(text)) {
     const rel = path.relative(root, text);
     if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
-      fail(`--scope ${value} is outside ${root}`);
+      fail(`${flag} ${value} is outside ${root}`);
     }
     text = rel.split(path.sep).join("/");
   }
@@ -708,7 +761,7 @@ function commandTask(args) {
     out(`goal:    ${contract.goal}`);
     out(`role:    ${contract.role}${contract.readOnly ? " (read-only)" : ""}`);
     out(`session: ${describeSession(contract)}`);
-    out(`scope:   ${contract.scope.join(", ") || "(none)"}`);
+    out(`scope:   ${contract.scope.join(", ") || "(none)"}${rescopes(contract)}`);
     if (contract.requireBrief) out(`brief:   ${BRIEF_FILE} (${shortHash(contract.requirementsHash)})`);
     out(`budgets: ${state.files.size}/${contract.budgets.maxFiles} files, ${state.writes}/${contract.budgets.maxWrites} writes${escalations(contract)}`);
     out(`checks:  ${checks ? (checks.ok ? "pass" : "fail") + " (" + checks.ranAt + ")" : "not run"}`);
@@ -725,12 +778,18 @@ function commandTask(args) {
     return;
   }
 
+  if (sub === "rescope") {
+    commandTaskRescope(root, args, sessionId);
+    return;
+  }
+
   if (sub !== "start") {
     fail(
       'usage: ratchet task start [--session <id>] [--user] --role coder --goal "..." --scope "src/**"\n' +
         "       ratchet task status [--session <id>]\n" +
         "       ratchet task bind --session <child-id> [--run <id> | --lead <session-id>]\n" +
-        '       ratchet task escalate [--session <id>] --max-writes N --reason "..."',
+        '       ratchet task escalate [--session <id>] --max-writes N --reason "..."\n' +
+        '       ratchet task rescope [--session <id>] --add "glob" --reason "..."',
     );
   }
 
@@ -1280,6 +1339,13 @@ function resultFor(root, contract, checks, extra = {}) {
       from: a.from,
       to: a.to,
     })),
+    scopeAmendments: (contract.scopeAmendments ?? []).map((a) => ({
+      at: a.at,
+      reason: a.reason,
+      added: a.added,
+      from: a.from,
+      to: a.to,
+    })),
     approvals: (contract.approvals ?? []).map((a) => ({ rule: a.rule, reason: a.reason, at: a.at })),
     checks: checks
       ? {
@@ -1427,6 +1493,7 @@ function commandDone(args) {
   const amendments = contract.checkAmendments ?? [];
   const briefAmendments = contract.requirementsAmendments ?? [];
   const budgetAmendments = contract.budgetAmendments ?? [];
+  const scopeAmendments = contract.scopeAmendments ?? [];
   const approvals = contract.approvals ?? [];
   writeJson(path.join(runDir(root, contract.id), "result.json"), result);
   clearCurrent(root, contract.id);
@@ -1448,6 +1515,13 @@ function commandDone(args) {
   if (amendments.length) out(`amended: ${amendments.map((a) => a.reason).join("; ")}`);
   if (budgetAmendments.length) {
     out(`budgets amended: ${budgetAmendments.map((a) => a.reason).join("; ")}`);
+  }
+  if (scopeAmendments.length) {
+    out(
+      `rescoped: ${scopeAmendments
+        .map((a) => `${a.reason} (added ${a.added.join(", ")})`)
+        .join("; ")}`,
+    );
   }
   if (briefAmendments.length) {
     out(`requirements amended: ${briefAmendments.map((a) => a.reason).join("; ")}`);
@@ -2687,6 +2761,7 @@ usage:
   ratchet task status [--session <id>]
   ratchet task bind --session <child-id> [--run <id> | --lead <session-id>]
   ratchet task escalate --max-writes N --reason "..."
+  ratchet task rescope --add "glob" --reason "..."
   ratchet report [--session <id>] [--json]    # allow/deny trail for the current run
   ratchet evidence [--run <id> | --session <id>] [--ci] [--json]  # the run certificate: checks, changes, exceptions
   ratchet digest [--limit N] [--thread <id>] [--root <path>] [--ci] [--json]  # rollup per project, optionally one thread
