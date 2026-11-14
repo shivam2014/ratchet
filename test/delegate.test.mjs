@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { eventsPath } from "../lib/contract.mjs";
-import { DELEGATE_FIELDS, delegateDecision, parseDelegateBrief } from "../lib/delegate.mjs";
+import { DELEGATE_FIELDS, DELEGATE_TEMPLATE, delegateDecision, parseDelegateBrief } from "../lib/delegate.mjs";
 import { readJsonl } from "../lib/fsx.mjs";
 import { BIN, tempRepo } from "./helpers.mjs";
 
@@ -147,6 +147,27 @@ test("delegate: a four-backtick fence holds a three-backtick sample", () => {
   assert.ok(parsed.lengths.walls > 0);
 });
 
+test("delegate: the template itself is not a brief", () => {
+  const parsed = parseDelegateBrief(DELEGATE_TEMPLATE);
+  assert.equal(parsed.found, true);
+  assert.deepEqual(parsed.missing, [...DELEGATE_FIELDS]);
+});
+
+test("delegate: an angle bracket inside a real answer is content", () => {
+  const parsed = parseDelegateBrief(
+    [
+      "```delegate",
+      "goal: ship the parser",
+      "walls: <repo> must not be reformatted",
+      "verify: npm test",
+      "open: none: mechanical",
+      "```",
+    ].join("\n"),
+  );
+  assert.deepEqual(parsed.missing, []);
+  assert.ok(parsed.lengths.walls > 0);
+});
+
 test("delegate: a complete brief is allowed and the decision keeps no prompt text", () => {
   const decision = delegateDecision(null, {
     input: { prompt: BRIEF, agent: "explore", description: "probe the guard" },
@@ -204,6 +225,16 @@ test("delegate: a recorded approval waives the block on the record", () => {
   assert.equal(decision.runId, "run-1");
   assert.equal(decision.delegate.approved, true);
   assert.match(decision.reason, /waived: external brief format/);
+});
+
+test("delegate hook: pasting the template back is refused, not accepted", (t) => {
+  const dir = repo(t);
+  const run = start(dir);
+  const result = hook(dir, `Here is the block:\n\n${DELEGATE_TEMPLATE}`);
+  assert.equal(result.status, 2, result.stderr);
+  assert.match(result.decision.reason, /Missing: goal, walls, verify, open/);
+  const row = readJsonl(eventsPath(dir, run)).find((entry) => entry.op === "delegate");
+  assert.deepEqual(row.delegate.missing, [...DELEGATE_FIELDS]);
 });
 
 test("delegate hook: a refusal exits 2 and lands in the run trail without the prompt", (t) => {
