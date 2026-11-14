@@ -71,15 +71,19 @@ test("shell writes: perl -pi and a redirect are observed by their named paths", 
   assert.equal(perl.status, 0, perl.stderr);
   const redirect = guardBash(dir, "printf 'x' > fixtures/b.txt");
   assert.equal(redirect.status, 0, redirect.stderr);
+  const glob = guardBash(dir, `perl -pi -e 's/a/b/' fixtures/*.json`);
+  assert.equal(glob.status, 0, glob.stderr);
 
   fs.mkdirSync(path.join(dir, "fixtures"));
   fs.writeFileSync(path.join(dir, "fixtures", "a.txt"), "b\n");
   fs.writeFileSync(path.join(dir, "fixtures", "b.txt"), "x\n");
+  fs.writeFileSync(path.join(dir, "fixtures", "c.json"), "{}\n");
+  fs.writeFileSync(path.join(dir, "fixtures", "d.json"), "{}\n");
 
   assert.equal(ratchet(dir, ["check"]).status, 0);
   const done = ratchet(dir, ["done"]);
   assert.equal(done.status, 0, done.stderr);
-  assert.match(done.stdout, /changed: 2 path\(s\), all in scope \(2 observed, 0 unobserved\)/);
+  assert.match(done.stdout, /changed: 4 path\(s\), all in scope \(4 observed, 0 unobserved\)/);
   assert.doesNotMatch(done.stdout, /allowed:|unobserved path/);
 });
 

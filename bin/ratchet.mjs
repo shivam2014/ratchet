@@ -60,6 +60,7 @@ import { APPROVABLE_RULES } from "../lib/classify.mjs";
 import { detectSandbox, quote as shellQuote, runSandboxed } from "../lib/sandbox.mjs";
 import { routePrompt } from "../lib/route.mjs";
 import { rootForEvent, repoBoundary } from "../lib/roots.mjs";
+import { matchesAny } from "../lib/glob.mjs";
 import { auditRules } from "../lib/rules.mjs";
 import { syncAgents } from "../lib/agents-md.mjs";
 import {
@@ -1422,8 +1423,12 @@ function commandDone(args) {
   const meaningful = changed.filter((p) => !isScratchPath(p));
   // Every changed path needs a write the guard named, or an amendment. Bash
   // paths count here because a command that names its files (`perl -pi`,
-  // `sed -i`, a redirect) is as observable as the write tool.
-  const unobserved = meaningful.filter((p) => !state.observed.has(p) && !amended.has(p));
+  // `sed -i`, a redirect) is as observable as the write tool. A glob names the
+  // set the shell expanded, so it covers its matches.
+  const observedGlobs = [...state.observed].filter((p) => /[*?\[]/.test(p));
+  const covered = (p) =>
+    state.observed.has(p) || (observedGlobs.length > 0 && matchesAny(p, observedGlobs));
+  const unobserved = meaningful.filter((p) => !covered(p) && !amended.has(p));
   const unresolved = [
     ...new Set(
       readJsonl(eventsPath(root, contract.id))
