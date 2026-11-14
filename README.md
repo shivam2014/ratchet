@@ -291,7 +291,7 @@ ratchet sandbox -- npm test
 
 The OpenCode adapters apply the rewrite in `execute.before`; they are the only adapters that can, because their runtime executes the tool with the input the hook returns. Other harnesses receive the profile as metadata, not enforcement, and `required: true` denies there instead of pretending.
 
-What the fence does not cover: write and edit tool calls (those are path-checked, not sandboxed), reads, network, and MCP or subagent calls that bypass the hook. It reopens the whole static root of each scope glob, not each matching file, and keeps `.git`, temp, and caches writable. A bare control command (`ratchet check`, `done`, `amend`, `abandon`, `sandbox`, or one `cd <dir> && ratchet ...`) runs outside the fence so it can write its own evidence; a compound command that includes it is fenced.
+What the fence does not cover: write and edit tool calls (those are path-checked, not sandboxed), reads, network, and MCP calls or harnesses that do not route a delegate through the hook. It reopens the whole static root of each scope glob, not each matching file, and keeps `.git`, temp, and caches writable. A bare control command (`ratchet check`, `done`, `amend`, `abandon`, `sandbox`, or one `cd <dir> && ratchet ...`) runs outside the fence so it can write its own evidence; a compound command that includes it is fenced.
 
 ## Harnesses
 
@@ -304,8 +304,8 @@ ratchet status
 |---|---|---|
 | pi | `.pi/extensions/ratchet.ts`, `.pi/skills/ratchet-mode` | strong: `before_agent_start`, `tool_call`, `tool_result`, `agent_end` hooks |
 | Claude Code | `.claude/settings.json` PreToolUse hook, `.claude/skills/ratchet-mode` | strong: `PreToolUse` |
-| OpenCode | `.opencode/plugins/ratchet.js` (v2 API; v1 fallback), `.agents/skills/ratchet-mode` | partial: built-in tools only; subagents and MCP may bypass. Its hook can rewrite a bash command, so the optional write fence is real there |
-| T3 Code | OpenCode provider plugin: tool guard and post-write checks; git/CI stop | partial: no T3-native prompt/stop yet; the plugin resolves the repo from each call because T3 roots one OpenCode instance at the app workspace. The OpenCode rewrite applies |
+| OpenCode | `.opencode/plugins/ratchet.js` (v2 API; v1 fallback), `.agents/skills/ratchet-mode` | partial: built-in tools and delegate briefs; MCP may bypass. Its hook can rewrite a bash command, so the optional write fence is real there |
+| T3 Code | OpenCode provider plugin: tool guard, delegate briefs, and post-write checks; git/CI stop | partial: no T3-native prompt/stop yet; the plugin resolves the repo from each call because T3 roots one OpenCode instance at the app workspace. The OpenCode rewrite applies |
 | Codex | `.codex/hooks.json` PreToolUse hook, `.agents/skills/ratchet-mode` | strong for `Bash`, `apply_patch`, and MCP; hosted tools are not covered; requires hook trust |
 | Cursor | not auto-installed yet; same `PreToolUse` shape as Claude | strong, verify current hook config |
 
@@ -313,7 +313,7 @@ Global paths are `~/.pi/agent/extensions`, `~/.claude/settings.json`, `~/.config
 
 For Bash calls the adapter resolves the repo from the command's `cd` target first, then the tool's `workdir`, then absolute paths. A `cd ~/repo && git commit` is guarded by `~/repo` even when the tool's workdir is `$HOME`; setting the workdir to the repo is still the clearer habit. A write resolves the repo from its target and stops at that repo's boundary, so one checkout's contract never governs another's files.
 
-T3 Code subagents share the plugin and their thread directory. A delegate works under the lead's contract only after `ratchet task bind --session <child-id>`; until then the denial names the lead and the exact bind command. Five concurrent binds are serialized by a state lock.
+T3 Code subagents share the plugin and their thread directory. The subagent call itself is checked as `delegate.before`, so the brief must carry goal, walls, verify, and open questions before the child starts. After that, a delegate works under the lead's contract only after `ratchet task bind --session <child-id>`; until then the denial names the lead and the exact bind command. Five concurrent binds are serialized by a state lock.
 
 In a repo with `.ratchet/config.json`, a write with no live contract is denied, not waved through; read-only commands (`git status`, `grep`) and `ratchet task start` remain allowed so the gate can be armed. Interpreter payloads — `python3 - <<EOF`, `node <<EOF`, `bun -e`, `sh -s`, `node -e`, `perl -e` — are denied even when the body names an in-scope path, because the guard cannot see the rest of it; put the code in `/tmp/probe.py` for a read-only probe, or in a file inside the scope for task code.
 
@@ -381,7 +381,7 @@ Pin the deploy run in the verify command. A bare `gh run watch` attaches to the 
 - **Evidence over prose.** The model's "done" message is not proof. The exit code of the repo's own checks is.
 - **CI is evidence on demand.** The CLI does not poll or ingest workflows. When asked, it reads one commit's status through `gh`, caches it briefly, and reports `unknown` rather than guessing.
 - **Boundaries are declared, not inferred.** `architecture.forbidden` and `architecture.cycles` make a narrow, deterministic check. It catches the edges the repo names; it does not claim to judge design.
-- **Policy is not a sandbox by default.** A hook can be bypassed by an unhooked tool, a subagent, an MCP call, or `--no-verify`. The optional write fence (`sandbox.enabled`) makes bash a kernel boundary when the adapter can rewrite the command; it is off by default and does not cover write tools, reads, network, MCP, or subagents. The authority is still git and CI: a pre-commit hook for local feedback, required checks and branch protection for the real boundary.
+- **Policy is not a sandbox by default.** A hook can be bypassed by an unhooked tool, an MCP call, or `--no-verify`. The optional write fence (`sandbox.enabled`) makes bash a kernel boundary when the adapter can rewrite the command; it is off by default and does not cover write tools, reads, network, MCP, or a child agent's own calls. The authority is still git and CI: a pre-commit hook for local feedback, required checks and branch protection for the real boundary.
 - **One rule table.** `ratchet audit` fails when a rule claims a machine layer but names no enforcer or no proof. A check that has never failed on a real past mistake is a guess.
 
 ## State
@@ -406,14 +406,14 @@ Contracts and events are plain JSON so any harness, script, or CI job can read t
 
 ## Status
 
-v0.2.0. Implemented: explicit contracts, session-bound contracts and worker aliases, requirements intake and brief locking, the no-verify/no-op refusal, `guard`, `check`, `done`, `audit`, `amend`, `abandon`, `approve`, the stop gate, opt-in prompt routing, installers for five harnesses, a git pre-commit hook, and CI. The default path is still an explicit `ratchet task start`.
+v0.2.0. Implemented: explicit contracts, session-bound contracts and worker aliases, requirements intake and brief locking, the no-verify/no-op refusal, `guard`, `check`, `done`, `audit`, `amend`, `abandon`, `approve`, the stop gate, delegate brief checks (`delegate.before`), opt-in prompt routing, installers for five harnesses, a git pre-commit hook, and CI. The default path is still an explicit `ratchet task start`.
 
 Routing is opt-in: set `auto.enabled` in `.ratchet/config.json`, and `ratchet hook` creates a contract from the prompt at submit time. It reads the prompt locally, makes no model call, and stores a hash rather than the raw text by default. See [`docs/vision.md`](docs/vision.md).
 
 ## What this is not
 
 - **Not a replacement for pstack.** pstack is a library of engineering playbooks. Ratchet is the enforcement kernel those playbooks can call.
-- **Not a sandbox by default.** A hook is policy, not a boundary. The optional write fence (`sandbox.enabled` in `.ratchet/config.json`) is a real kernel boundary for bash when it is enabled and the harness can rewrite the command; it is off by default and does not cover write/edit tools, MCP or subagent calls, reads, or the network. For the full boundary, run the agent in a container or a read-only checkout and let CI be the authority.
+- **Not a sandbox by default.** A hook is policy, not a boundary. The optional write fence (`sandbox.enabled` in `.ratchet/config.json`) is a real kernel boundary for bash when it is enabled and the harness can rewrite the command; it is off by default and does not cover write/edit tools, MCP calls, a child agent's own calls, reads, or the network. For the full boundary, run the agent in a container or a read-only checkout and let CI be the authority.
 - **Not a planner.** The contract is small on purpose.
 
 ## Docs
