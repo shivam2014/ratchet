@@ -197,6 +197,15 @@ test("classify: hard rules still catch the real commands", () => {
   assert.equal(shell.hardDeny, true);
 });
 
+test("classify: reading the hooks path is not an override", () => {
+  assert.equal(classifyBash("git config --get core.hooksPath").hardDeny, false);
+  assert.equal(classifyBash("git config --get-all core.hooksPath").hardDeny, false);
+  assert.equal(classifyBash("git config --get-regexp '^core\\.hooksPath$'").hardDeny, false);
+  assert.equal(classifyBash("git config --list --show-origin").hardDeny, false);
+  assert.equal(classifyBash("git config core.hooksPath .githooks").hardDeny, true);
+  assert.equal(classifyBash("git config --unset core.hooksPath").hardDeny, true);
+});
+
 test("classify: command substitution is parsed, not blanket-denied", () => {
   const push = classifyBash("echo $(git push --force)");
   assert.equal(push.hardDeny, true);
