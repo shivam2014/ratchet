@@ -204,6 +204,11 @@ test("delegate hook: a refusal exits 2 and lands in the run trail without the pr
   assert.equal(row.tool, "subagent");
   assert.deepEqual(row.delegate.missing, [...DELEGATE_FIELDS]);
   assert.equal(row.delegate.description, "probe the guard");
+
+  const report = ratchet(dir, ["report", "--session", "s-1"]);
+  assert.equal(report.status, 0, report.stderr);
+  assert.match(report.stdout, /DENY\s+subagent\s+probe the guard\s+— brief missing: goal, walls, verify, open/);
+  assert.doesNotMatch(report.stdout, /A delegated task is given as walls/, "the template stays out of the human report");
 });
 
 test("delegate hook: a complete brief is allowed and reported by description", (t) => {
@@ -221,7 +226,6 @@ test("delegate hook: a complete brief is allowed and reported by description", (
   const report = ratchet(dir, ["report", "--session", "s-1"]);
   assert.equal(report.status, 0, report.stderr);
   assert.match(report.stdout, /ALLOW\s+subagent\s+probe the guard/);
-  assert.match(report.stdout, /delegate brief complete/);
 });
 
 test("delegate hook: approve --rule delegate-brief waives the block for the contract", (t) => {

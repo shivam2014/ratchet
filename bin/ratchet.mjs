@@ -2493,6 +2493,22 @@ function commandPrompt(args) {
   out(briefText(root, contract));
 }
 
+/**
+ * A delegate row's reason is a teaching message for the model. A human reading
+ * the report needs the fact, so the structured record supplies the line.
+ */
+function reportReason(entry) {
+  const delegate = entry.delegate;
+  if (!delegate) return entry.reason ? `  — ${entry.reason}` : "";
+  if (delegate.resume) return "  — resume";
+  if (delegate.approved) return "  — waived by approval";
+  if (Array.isArray(delegate.missing) && delegate.missing.length) {
+    return `  — brief missing: ${delegate.missing.join(", ")}`;
+  }
+  if (delegate.open_none) return "  — open: none";
+  return "";
+}
+
 function commandReport(args) {
   const root = findRoot(process.cwd());
   // After done the pointer is released, so fall back to the newest run.
@@ -2519,8 +2535,7 @@ function commandReport(args) {
   for (const e of events) {
     // A delegate row names the task it tried to hand off, not a path.
     const detail = e.delegate?.description || (e.paths ?? []).join(", ") || "-";
-    const reason = e.reason ? `  — ${e.reason}` : "";
-    out(`${e.decision.toUpperCase().padEnd(5)} ${String(e.tool).padEnd(6)} ${detail}${reason}`);
+    out(`${e.decision.toUpperCase().padEnd(5)} ${String(e.tool).padEnd(6)} ${detail}${reportReason(e)}`);
   }
 
   // Decisions made while no contract was live have no run to attach to.
@@ -2530,8 +2545,7 @@ function commandReport(args) {
     out(`unbound: ${unbound.length} decision(s) outside a contract`);
     for (const e of unbound.slice(-20)) {
       const detail = e.delegate?.description || (e.paths ?? []).join(", ") || "-";
-      const reason = e.reason ? `  — ${e.reason}` : "";
-      out(`${String(e.decision).toUpperCase().padEnd(5)} ${String(e.tool).padEnd(6)} ${detail}${reason}`);
+      out(`${String(e.decision).toUpperCase().padEnd(5)} ${String(e.tool).padEnd(6)} ${detail}${reportReason(e)}`);
     }
   }
 
