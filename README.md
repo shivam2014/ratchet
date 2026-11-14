@@ -52,7 +52,7 @@ The whole policy is a small JSON file, readable by any harness, script, or CI jo
 | `budgets` | Caps on distinct files and writes. Crossing a cap denies. Scratch files (`tmp-*`, `*.tmp`, `scratch/`) and paths inferred from bash do not count. |
 | `verify` | Commands `ratchet check` runs. `ratchet done` refuses unless all exit 0. A non-read-only contract needs at least one that can fail. |
 | `requireBrief` / `requirementsHash` | The requirements brief is required for this run, plus the hash it was started with. `check` and `done` refuse if the file disappears or changes. |
-| `role` | Capability profile: coder, reviewer, writer, or a repo-defined role. |
+| `role` | Capability profile: coder, reviewer, writer, deploy, or a repo-defined role. `deploy` may push from a clean tree and cannot write files. |
 | `goal` | Audit label. |
 | `session_id` / `aliases` | The lead harness session and any worker sessions bound with `ratchet task bind`. Empty means a manual contract. |
 
@@ -200,9 +200,25 @@ ratchet task bind --session <child-id> --run <lead-run> # or name the lead's run
 ratchet task bind --session <child-id> --lead <lead-session-id>
 ```
 
-The alias is stored in the contract (`aliases`). `ratchet check`, `ratchet done`, `ratchet task status`, `ratchet status`, and `ratchet digest --thread` accept `--session`. A worker can check the lead's contract, but only the lead session can close or amend it.
+The alias is stored in the contract (`aliases`). `ratchet check`, `ratchet done`, `ratchet task status`, `ratchet status`, and `ratchet digest --thread` accept `--session`. A worker can check the lead's contract, but only the lead session can close or amend it. A write from an unbound session in the same checkout is denied with the exact `task bind` command, and concurrent binds are serialized so five delegates cannot erase each other's alias.
 
-**The checkout is still shared.** Two live contracts share one git index and one working tree, so file conflicts are possible even when scopes differ. `ratchet status` lists every live contract and warns. Use one worktree per lead when two threads can touch the same files.
+**The checkout is still shared.** Two live contracts share one git index and one working tree, so file conflicts are possible even when scopes differ. `ratchet status` lists every live contract and warns. Use one worktree per lead when two threads can touch the same files. A worktree inherits its main checkout's policy (checks, gates) with `ratchet init`, but owns its contract state:
+
+```bash
+git worktree add ../repo-feature -b feature
+cd ../repo-feature && ratchet init
+ratchet task start --role coder --goal "..." --scope "web/**" --verify "npm test"
+```
+
+The guard resolves the root from the write target and stops at the repository boundary, so a `$HOME` contract cannot deny a write in another checkout, worktree or not. `ratchet task start --user` refuses to run inside a repo for the same reason.
+
+When the estimate was low, raise the live contract's budget instead of abandoning it:
+
+```bash
+ratchet task escalate --max-writes 200 --reason "two more test files than planned"
+```
+
+The contract records the old value, the new value, and the reason; `done` reports it. `escalate` only raises, and only the lead session can call it. A worker that needs more budget asks its lead.
 
 Tests written inside a task change the check surface, so `check` and `done` refuse until you accept the change on the record:
 
@@ -217,9 +233,10 @@ A hard rule blocked a legitimate operation? A human can approve one for the live
 
 ```bash
 ratchet approve --rule force-push --reason "fresh public history"
+ratchet approve --rule guard-install --reason "ship the adapter fix"
 ```
 
-Approvable rules are `force-push`, `hard-reset`, and `git-clean`. The approval is stored in `contract.json`, reported by `done`, and written to `result.json`. Privilege escalation, `--no-verify`, guard-state changes, and scope denials are not approvable.
+Approvable rules are `force-push`, `hard-reset`, `git-clean`, and `guard-install`. A forced push includes `--force-with-lease`, `--force-if-includes`, and a `+refspec`: they rewrite history the same way. The approval is stored in `contract.json`, reported by `done`, and written to `result.json`. Privilege escalation, `--no-verify`, disabling or uninstalling the guard, and scope denials are not approvable.
 
 `--scope` takes one glob per flag; repeat it or use a comma-separated list (`--scope "src/**,tests/**"`). The default write budget is 120; pass `--max-writes` for a larger task.
 
@@ -286,9 +303,21 @@ ratchet status
 
 Global paths are `~/.pi/agent/extensions`, `~/.claude/settings.json`, `~/.config/opencode/plugins`, `~/.codex/hooks.json`, and `~/.agents/skills`. `ratchet status` reports adapters found on disk even when this repo has no install manifest, and labels them `(detected)`.
 
-For Bash calls the adapter resolves the repo from the command's `cd` target first, then the tool's `workdir`, then absolute paths. A `cd ~/repo && git commit` is guarded by `~/repo` even when the tool's workdir is `$HOME`; setting the workdir to the repo is still the clearer habit.
+For Bash calls the adapter resolves the repo from the command's `cd` target first, then the tool's `workdir`, then absolute paths. A `cd ~/repo && git commit` is guarded by `~/repo` even when the tool's workdir is `$HOME`; setting the workdir to the repo is still the clearer habit. A write resolves the repo from its target and stops at that repo's boundary, so one checkout's contract never governs another's files.
 
-In a repo with `.ratchet/config.json`, a write with no live contract is denied, not waved through; read-only commands (`git status`, `grep`) and `ratchet task start` remain allowed so the gate can be armed. Interpreter payloads — `python3 - <<EOF`, `node <<EOF`, `bun -e`, `sh -s`, `node -e`, `perl -e` — are denied even when the body names an in-scope path, because the guard cannot see the rest of it; put the code in `/tmp/probe.py` for a read-only probe, or in a file inside the scope for task code. If `done` prints "the guard observed 0 writes" while files changed, the adapter is not wired: the check surface was enforced, scope was not.
+T3 Code subagents share the plugin and their thread directory. A delegate works under the lead's contract only after `ratchet task bind --session <child-id>`; until then the denial names the lead and the exact bind command. Five concurrent binds are serialized by a state lock.
+
+In a repo with `.ratchet/config.json`, a write with no live contract is denied, not waved through; read-only commands (`git status`, `grep`) and `ratchet task start` remain allowed so the gate can be armed. Interpreter payloads — `python3 - <<EOF`, `node <<EOF`, `bun -e`, `sh -s`, `node -e`, `perl -e` — are denied even when the body names an in-scope path, because the guard cannot see the rest of it; put the code in `/tmp/probe.py` for a read-only probe, or in a file inside the scope for task code.
+
+`ratchet done` certifies only what it can audit. In a git root it diffs the tree against the contract's base and refuses changed paths outside scope. It also compares each changed path with an observed write or an amendment: one observed file does not cover a second, unobserved one. If the change is genuinely intended, accept it on the record with `ratchet done --allow-unobserved "why"`; the reason and paths land in `result.json` as an exception. In a non-git root it refuses when the guard observed no writes, because observation is the only evidence there. A contract started after the edits cannot certify them silently; `--allow-unobserved` records why they are accepted.
+
+`git push` is a deploy, not a file write. A deploy contract pushes from a clean tree and cannot edit files:
+
+```bash
+ratchet task start --role deploy --goal "ship main" --verify "gh run watch"
+```
+
+A code contract may also push once `ratchet check` passed and every changed path is in scope; the deny reason names whichever of the two is missing.
 
 `--project` is the default. Use `--user` for global installs. Omit `--harness` in a terminal and Ratchet prompts with the harnesses it detected. `--dry-run` prints the plan without writing. `ratchet uninstall --harness ...` reverses only what the manifest says it installed.
 
@@ -302,12 +331,14 @@ In a repo with `.ratchet/config.json`, a write with no live contract is denied, 
 | `ratchet uninstall` | Remove only the files Ratchet recorded |
 | `ratchet status` | Show the contract (optionally `--session`), its age, every live contract in the checkout, stranded runs, installed harnesses, and enabled/disabled state |
 | `ratchet disable` / `enable` | Kill switch for the guard, with a recorded reason |
-| `ratchet task start` | Write a contract and make it current; `--session <id>` binds it to a thread; `--user` roots a narrow setup contract at `$HOME`; `--require-brief` locks a valid `.ratchet/requirements.md`; `--pstack` gates source behind the plan and sketch artifacts; `--bend` gates Bend code behind `LAWS.bend`; `--force` replaces a live contract the caller owns and marks it abandoned |
+| `ratchet task start` | Write a contract and make it current; `--session <id>` binds it to a thread; `--user` roots a narrow setup contract at `$HOME`; `--role deploy` allows `git push` from a clean tree with no write scope; `--require-brief` locks a valid `.ratchet/requirements.md`; `--pstack` gates source behind the plan and sketch artifacts; `--bend` gates Bend code behind `LAWS.bend`; `--force` replaces a live contract the caller owns and marks it abandoned |
 | `ratchet task status` | Show scope, budgets, check state, and session (`--session <id>` resolves the thread's contract) |
 | `ratchet task bind` | Attach a worker `--session` to the lead's contract (`--run <id>` or `--lead <session-id>`); the worker inherits the boundary |
+| `ratchet task escalate` | Raise a live contract's `--max-files`/`--max-writes` on the record (`--reason` required); lead session only, upward only |
 | `ratchet prompt` | Render the contract brief to inject into a system prompt (`--session <id>`) |
 | `ratchet guard` | Enforce one normalised tool event from stdin |
 | `ratchet check` | Run the contract's verification commands, then the configured architecture boundary; save evidence (`--session <id>`) |
+| `ratchet done` | Close the contract after a passing check; refuses changed paths that were neither observed nor amended; `--allow-unobserved "why"` accepts them as a recorded exception |
 | `ratchet hook pre-commit` | Refuse staged paths outside scope or runtime state, then run the contract's verify commands |
 | `ratchet report` | Show the allow/deny trail for a run; `--session <id>`; `--json` for machine output |
 | `ratchet evidence` | Per-run certificate: checks, changed paths, out-of-scope changes, amendments, approvals, rules; `--run <id>`, `--session <id>`, `--ci`, `--json` |

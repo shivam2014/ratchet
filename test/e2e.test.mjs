@@ -639,6 +639,7 @@ test("e2e: evidence certifies a clean run", () => {
   assert.equal(start.status, 0, start.stderr);
   fs.mkdirSync(path.join(dir, "src"), { recursive: true });
   fs.writeFileSync(path.join(dir, "src", "a.ts"), "export const a = 1\n");
+  assert.equal(ratchet(dir, ["guard"], event("write", { path: "src/a.ts" }, dir)).status, 0);
 
   assert.equal(ratchet(dir, ["check"]).status, 0);
   assert.equal(ratchet(dir, ["done"]).status, 0);
@@ -699,6 +700,7 @@ test("e2e: digest shows the global view", () => {
   assert.equal(start("first").status, 0);
   fs.mkdirSync(path.join(dir, "src"), { recursive: true });
   fs.writeFileSync(path.join(dir, "src", "a.ts"), "a\n");
+  assert.equal(ratchet(dir, ["guard"], event("write", { path: "src/a.ts" }, dir)).status, 0);
   assert.equal(ratchet(dir, ["check"]).status, 0);
   assert.equal(ratchet(dir, ["done"]).status, 0);
   assert.equal(start("second").status, 0);

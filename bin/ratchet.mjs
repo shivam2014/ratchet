@@ -40,7 +40,7 @@ import {
   saveConfig,
   saveContract,
 } from "../lib/contract.mjs";
-import { decide, loadState, record } from "../lib/decide.mjs";
+import { decide, isScratchPath, loadState, record, toolKind, writeTargets } from "../lib/decide.mjs";
 import { runChecks, saveChecks } from "../lib/checks.mjs";
 import { BRIEF_FILE, QUESTIONS, parseAnswers, renderBrief, scaffoldBrief, validateBrief } from "../lib/brief.mjs";
 import { verifyProblem } from "../lib/verify.mjs";
@@ -48,9 +48,10 @@ import { EventError, appendEvent, parseEvent } from "../lib/events.mjs";
 import { evaluateStop } from "../lib/stop.mjs";
 import { runPostChecks } from "../lib/post-checks.mjs";
 import { computeCheckSurface, diffCheckSurface, lockCheckSurface } from "../lib/check-surface.mjs";
-import { taskChanges, taskScopeViolations } from "../lib/scope-audit.mjs";
+import { taskChanges, taskScopeViolations, changedPaths } from "../lib/scope-audit.mjs";
 import { preCommitReport } from "../lib/precommit.mjs";
-import { cleanViolation } from "../lib/clean.mjs";
+import { cleanViolation, headCommit } from "../lib/clean.mjs";
+import { withStateLock } from "../lib/lock.mjs";
 import { buildEvidence, evidenceClean } from "../lib/evidence.mjs";
 import { buildDigest } from "../lib/digest.mjs";
 import { ciStatus, commitForRun } from "../lib/ci.mjs";
@@ -58,6 +59,7 @@ import { architectureCheck } from "../lib/architecture.mjs";
 import { APPROVABLE_RULES } from "../lib/classify.mjs";
 import { detectSandbox, quote as shellQuote, runSandboxed } from "../lib/sandbox.mjs";
 import { routePrompt } from "../lib/route.mjs";
+import { rootForEvent, repoBoundary } from "../lib/roots.mjs";
 import { auditRules } from "../lib/rules.mjs";
 import { syncAgents } from "../lib/agents-md.mjs";
 import {
@@ -321,12 +323,26 @@ function commandInit(args) {
     fail(`.ratchet/config.json already exists at ${root}. Use --force to replace it.`);
   }
   const config = defaultConfig(root);
+  // A git worktree shares history with its main checkout but not its working
+  // tree. Inherit the policy that describes the project (checks, gates), never
+  // the main checkout's runs or current pointer: state stays worktree-local.
+  const main = commonRepoRoot(root);
+  const inherited = main ? loadConfig(main) : null;
+  if (inherited) {
+    for (const key of ["checks", "post", "gates", "sandbox", "architecture"]) {
+      if (inherited[key] !== undefined) config[key] = inherited[key];
+    }
+    config.inheritedFrom = main;
+  }
   saveConfig(root, config);
   ensureDir(path.join(stateDir(root), "runs"));
-  writeText(path.join(stateDir(root), ".gitignore"), "runs/\nlast-check.json\nevents.jsonl\ncurrent\ninstall.json\nci-cache.json\n");
+  writeText(path.join(stateDir(root), ".gitignore"), "runs/\nlast-check.json\nevents.jsonl\ncurrent\ninstall.json\nci-cache.json\nstate.lock\n");
   const rules = path.join(stateDir(root), "rules.tsv");
   if (!fs.existsSync(rules)) writeText(rules, "rule\tlayer\tenforcer\tproof\n");
   out(`ratchet init: ${root}`);
+  if (inherited) {
+    out(`inherited: ${config.checks.length} check(s) from ${main} (worktree; state stays here)`);
+  }
   out(`checks: ${config.checks.length ? config.checks.map((c) => c.id).join(", ") : "none detected"}`);
   out("");
   out("next:");
@@ -335,6 +351,39 @@ function commandInit(args) {
   out(`  ratchet task start --role coder --goal "what you are changing" --scope "src/**" --verify "npm test"`);
   out("  ratchet check");
   out("  ratchet done");
+}
+
+/**
+ * The main checkout for a git worktree, or null in a normal repo. A worktree's
+ * `.git` is a file naming `<main>/.git/worktrees/<name>`; asking git for the
+ * common dir handles relative and absolute layouts.
+ */
+function commonRepoRoot(root) {
+  const result = spawnSync("git", ["rev-parse", "--git-common-dir"], { cwd: root, encoding: "utf8" });
+  if (result.status !== 0) return null;
+  const common = path.resolve(root, String(result.stdout || "").trim());
+  const main = path.basename(common) === ".git" ? path.dirname(common) : common;
+  return path.resolve(main) === path.resolve(root) ? null : main;
+}
+
+/**
+ * `--user` roots a contract at $HOME. From inside a checkout that is the wrong
+ * root: it produces a home contract that either cannot write the repo or, with
+ * a wide scope, becomes a global gate. Point at the repo instead.
+ */
+function refuseUserFromRepo(root, userMode) {
+  if (!userMode) return;
+  const repo = repoBoundary(process.cwd());
+  if (!repo || path.resolve(repo) === path.resolve(root)) return;
+  fail(
+    [
+      `REFUSED: --user roots the contract at ${root}.`,
+      `You are inside ${repo}.`,
+      "Start it there instead:",
+      '  ratchet task start --role coder --goal "..." --scope "src/**" --verify "npm test"',
+      "A repo contract owns its own files; --user is for paths outside every checkout.",
+    ].join("\n"),
+  );
 }
 
 /**
@@ -460,6 +509,12 @@ function leadSession(contract) {
   return lead === undefined || lead === null ? "" : String(lead).trim();
 }
 
+/** "  (escalated 2x)" when a contract's budget moved. */
+function escalations(contract) {
+  const count = (contract.budgetAmendments ?? []).length;
+  return count ? `  (escalated ${count}x)` : "";
+}
+
 /**
  * Destructive commands act as the contract's lead. A worker alias inherits the
  * boundary for guard and check purposes, but it cannot close or amend the
@@ -496,34 +551,98 @@ function commandTaskBind(root, args, sessionId) {
     fail("No active task contract to bind. Pass --run <id> or --lead <session-id>, or start one first.");
   }
   if (runFinished(root, contract.id)) fail(`run ${contract.id} is already closed`);
-  if (contractSessions(contract).includes(sessionId)) {
-    out(`already bound: ${sessionId} -> ${contract.id}`);
+
+  // Five delegates can bind at once. Re-read and mutate under one lock so the
+  // last writer cannot erase another worker's alias.
+  const bound = withStateLock(root, () => {
+    const fresh = loadRun(root, contract.id);
+    if (!fresh || runFinished(root, fresh.id)) return { closed: true };
+    if (contractSessions(fresh).includes(sessionId)) return { already: true, contract: fresh };
+
+    // A session belongs to one boundary. Moving it silently would let a worker
+    // escape the lead's scope by re-binding, so refuse and name the owner.
+    const owner = allRuns(root)
+      .filter((other) => !runFinished(root, other.id) && other.id !== fresh.id)
+      .find((other) => contractSessions(other).includes(sessionId));
+    if (owner) return { owner, contract: fresh };
+
+    addSessionAlias(fresh, sessionId);
+    // Binding is metadata on the contract, not a new current pointer: it must not
+    // shift the CLI fallback away from the run a human is working on.
+    saveContract(root, fresh, { pointer: false });
+    return { contract: fresh };
+  });
+
+  if (bound.closed) fail(`run ${contract.id} is already closed`);
+  if (bound.already) {
+    out(`already bound: ${sessionId} -> ${bound.contract.id}`);
     return;
   }
-
-  // A session belongs to one boundary. Moving it silently would let a worker
-  // escape the lead's scope by re-binding, so refuse and name the owner.
-  const owner = allRuns(root)
-    .filter((other) => !runFinished(root, other.id) && other.id !== contract.id)
-    .find((other) => contractSessions(other).includes(sessionId));
-  if (owner) {
+  if (bound.owner) {
     fail(
       [
-        `session ${sessionId} is already bound to ${owner.id} (${describeSession(owner)})`,
-        `close that contract first: ratchet done --session ${leadSession(owner) || "<lead>"}`,
-        `or close one run directly: ratchet abandon --run ${owner.id} --reason "..."`,
+        `session ${sessionId} is already bound to ${bound.owner.id} (${describeSession(bound.owner)})`,
+        `close that contract first: ratchet done --session ${leadSession(bound.owner) || "<lead>"}`,
+        `or close one run directly: ratchet abandon --run ${bound.owner.id} --reason "..."`,
       ].join("\n"),
     );
   }
-
-  addSessionAlias(contract, sessionId);
-  // Binding is metadata on the contract, not a new current pointer: it must not
-  // shift the CLI fallback away from the run a human is working on.
-  saveContract(root, contract, { pointer: false });
+  contract = bound.contract;
   out(`BOUND  ${sessionId}`);
   out(`contract: ${contract.id}  (${contract.goal})`);
   out(`scope:    ${contract.scope.join(", ") || "(none)"}`);
   out("the worker inherits this contract's scope, budgets, checks, and evidence");
+}
+
+/**
+ * Raise a live contract's budget on the record. The budget is a guard against
+ * silent scope creep, not a life sentence: when the work is real and the
+ * estimate was low, escalate and keep the evidence instead of abandoning the
+ * run and starting over. Lowering a budget is not an escalation.
+ */
+function commandTaskEscalate(root, args, sessionId) {
+  const contract = requireContract(root, sessionId);
+  assertLeadOwner(contract, sessionId, "escalate");
+  const reason = String(args.one("reason", "")).trim();
+  if (!reason) {
+    fail('escalate needs --reason "..." so the audit trail records why the budget moved');
+  }
+
+  const current = {
+    maxFiles: Number(contract.budgets?.maxFiles ?? 0),
+    maxWrites: Number(contract.budgets?.maxWrites ?? 0),
+  };
+  const next = { ...current };
+  let changed = false;
+  for (const [flag, key, label] of [
+    ["max-files", "maxFiles", "files"],
+    ["max-writes", "maxWrites", "writes"],
+  ]) {
+    const raw = args.one(flag);
+    if (raw === undefined) continue;
+    const value = Number(raw);
+    if (!Number.isInteger(value) || value < 1) fail(`--${flag} must be a positive integer`);
+    if (value <= current[key]) {
+      fail(`escalate only raises a budget: ${label} is already ${current[key]}, got ${value}`);
+    }
+    next[key] = value;
+    changed = true;
+  }
+  if (!changed) fail("escalate needs --max-files N or --max-writes N");
+
+  const amendment = { at: new Date().toISOString(), reason, from: current, to: next };
+  contract.budgets = { ...(contract.budgets ?? {}), ...next };
+  contract.budgetAmendments = [...(contract.budgetAmendments ?? []), amendment];
+  saveContract(root, contract);
+
+  const parts = [];
+  if (next.maxFiles !== current.maxFiles) parts.push(`files ${current.maxFiles} -> ${next.maxFiles}`);
+  if (next.maxWrites !== current.maxWrites) parts.push(`writes ${current.maxWrites} -> ${next.maxWrites}`);
+  out(`ESCALATED  ${contract.id}`);
+  out(`reason:    ${reason}`);
+  out(`budgets:   ${parts.join(", ")}`);
+  out(`record:    ${contract.budgetAmendments.length} budget amendment(s) in the contract`);
+  out("next:      retry the denied write");
 }
 
 /**
@@ -539,7 +658,7 @@ function ensureUserState(root) {
   ensureDir(path.join(stateDir(root), "runs"));
   writeText(
     path.join(stateDir(root), ".gitignore"),
-    "runs/\nlast-check.json\nevents.jsonl\ncurrent\ninstall.json\nci-cache.json\n",
+    "runs/\nlast-check.json\nevents.jsonl\ncurrent\ninstall.json\nci-cache.json\nstate.lock\n",
   );
   const rules = path.join(stateDir(root), "rules.tsv");
   if (!fs.existsSync(rules)) writeText(rules, "rule\tlayer\tenforcer\tproof\n");
@@ -566,6 +685,7 @@ function commandTask(args) {
   const sub = args.positional[0];
   const userMode = args.has("user");
   const root = userMode ? os.homedir() : findRoot(process.cwd());
+  refuseUserFromRepo(root, userMode);
   const config = userMode ? ensureUserState(root) : requireConfig(root);
   const sessionId = flagValue(args, "session");
 
@@ -574,12 +694,13 @@ function commandTask(args) {
     const state = loadState(root, contract.id);
     const checks = readJson(checksPath(root, contract.id), null);
     out(`run:     ${contract.id}`);
+    out(`root:    ${contract.root ?? root}`);
     out(`goal:    ${contract.goal}`);
     out(`role:    ${contract.role}${contract.readOnly ? " (read-only)" : ""}`);
     out(`session: ${describeSession(contract)}`);
     out(`scope:   ${contract.scope.join(", ") || "(none)"}`);
     if (contract.requireBrief) out(`brief:   ${BRIEF_FILE} (${shortHash(contract.requirementsHash)})`);
-    out(`budgets: ${state.files.size}/${contract.budgets.maxFiles} files, ${state.writes}/${contract.budgets.maxWrites} writes`);
+    out(`budgets: ${state.files.size}/${contract.budgets.maxFiles} files, ${state.writes}/${contract.budgets.maxWrites} writes${escalations(contract)}`);
     out(`checks:  ${checks ? (checks.ok ? "pass" : "fail") + " (" + checks.ranAt + ")" : "not run"}`);
     return;
   }
@@ -589,15 +710,28 @@ function commandTask(args) {
     return;
   }
 
+  if (sub === "escalate") {
+    commandTaskEscalate(root, args, sessionId);
+    return;
+  }
+
   if (sub !== "start") {
     fail(
       'usage: ratchet task start [--session <id>] [--user] --role coder --goal "..." --scope "src/**"\n' +
         "       ratchet task status [--session <id>]\n" +
-        "       ratchet task bind --session <child-id> [--run <id> | --lead <session-id>]",
+        "       ratchet task bind --session <child-id> [--run <id> | --lead <session-id>]\n" +
+        '       ratchet task escalate [--session <id>] --max-writes N --reason "..."',
     );
   }
 
-  const requireClean = args.has("require-clean");
+  const role = String(args.one("role", "coder"));
+  const isDeploy = role === "deploy";
+  if (isDeploy && args.all("scope").length) {
+    fail("--role deploy takes no --scope: a deploy pushes commits and cannot edit files.");
+  }
+  // A deploy pushes commits, so it may only start from a clean tree. The same
+  // requirement refuses "deploy the working tree" before a push can try it.
+  const requireClean = args.has("require-clean") || isDeploy;
   if (requireClean) {
     const dirty = cleanViolation(root, { id: "a new contract", requireClean: true });
     if (dirty) fail(dirty);
@@ -729,10 +863,11 @@ function commandTask(args) {
 
   const goal = String(args.one("goal", args.positional.slice(1).join(" ")) || "").trim();
   if (!goal) fail("task start needs --goal \"...\"");
-  const role = String(args.one("role", "coder"));
   const readOnly = taskReadOnly(args);
-  const scope = (args.all("scope").length ? splitGlobs(args.all("scope")) : config.defaults?.scope ?? [])
-    .map((value) => normaliseScope(root, value));
+  const scope = isDeploy
+    ? []
+    : (args.all("scope").length ? splitGlobs(args.all("scope")) : config.defaults?.scope ?? [])
+        .map((value) => normaliseScope(root, value));
   if (userMode && !readOnly && scope.includes("**")) {
     fail(
       '--user refuses --scope "**": it would cover every path under the home directory. ' +
@@ -744,7 +879,7 @@ function commandTask(args) {
       fail('--scope takes one glob per flag. Repeat --scope, or separate globs with commas: --scope "src/**,tests/**"');
     }
   }
-  if (!readOnly && !scope.length) {
+  if (!readOnly && !isDeploy && !scope.length) {
     fail('task start needs --scope (for example --scope "src/**" --scope "tests/**"), or pass --read-only.');
   }
   const deny = [...splitGlobs(config.defaults?.deny ?? []), ...splitGlobs(args.all("deny"))];
@@ -771,6 +906,7 @@ function commandTask(args) {
     });
   }
   gates.push(...(config.gates ?? []));
+  if (isDeploy) gates.length = 0;
   const scoped = gates.length
     ? [...new Set([...scope, ...gates.map((gate) => gate.artifact), ...(args.has("bend") ? ["PROOF.bend"] : [])])]
     : scope;
@@ -794,8 +930,10 @@ function commandTask(args) {
   saveContract(root, contract);
   out(`run:     ${contract.id}`);
   if (sessionId) out(`session: ${sessionId}`);
+  out(`root:    ${contract.root}`);
   out(`contract ${path.join(runDir(root, contract.id), "contract.json")}`);
-  out(`scope:   ${contract.scope.join(", ")}`);
+  out(`scope:   ${contract.scope.join(", ") || "(none)"}`);
+  if (isDeploy) out("deploy:  git push allowed from a clean tree; file writes denied");
   out(`budgets: ${contract.budgets.maxFiles} files, ${contract.budgets.maxWrites} writes`);
   if (contract.gates?.length) out(`gates:   ${contract.gates.map((g) => g.artifact).join(", ")}`);
   if (contract.requireClean) out("clean:   required (tracked changes must be committed)");
@@ -805,6 +943,16 @@ function commandTask(args) {
   if (nowLive.length > 1) {
     out("");
     out(`note:    ${nowLive.length} live contracts now share this checkout; the git index and working tree are still shared.`);
+    for (const run of nowLive) {
+      out(`         ${run.id}  lead: ${leadSession(run) || "manual"}`);
+    }
+    if (sessionId) {
+      const other = nowLive.find((run) => run.id !== contract.id);
+      if (other) {
+        out(`         if this session is a delegate of that lead, bind instead of starting:`);
+        out(`         ratchet task bind --session ${sessionId} --run ${other.id}`);
+      }
+    }
     out("         use one worktree per lead when file overlap is possible.");
   }
 }
@@ -845,6 +993,40 @@ function disabledPath(root) {
   return path.join(stateDir(root), "disabled.json");
 }
 
+/**
+ * Resolve the root an event belongs to. A write follows its target, so a write
+ * into another checkout resolves to that checkout's config or to no gate. Bash
+ * and reads follow the workdir.
+ */
+function eventRoot(event) {
+  const targets = toolKind(event.tool) === "write" ? writeTargets(event) : [];
+  return rootForEvent(event, targets, {
+    isLive: (root) => Boolean(loadRunForSession(root, event.session_id)),
+  });
+}
+
+/**
+ * The root whose gate applies, or null when the target is another checkout
+ * with no config. Non-tool events still need a root for routing, so they keep
+ * the nearest-root fallback.
+ */
+function gateRoot(event) {
+  const root = eventRoot(event);
+  if (root) return root;
+  return toolKind(event.tool) === "write" ? null : findRoot(event.cwd || process.cwd());
+}
+
+/** No config governs this target: it is outside ratchet's jurisdiction. */
+function noGateDecision() {
+  return {
+    allow: true,
+    reason: "no .ratchet/config.json governs this target",
+    paths: [],
+    op: "other",
+    runId: null,
+  };
+}
+
 function disabledState(root) {
   const state = readJson(disabledPath(root), null);
   return state?.disabled ? state : null;
@@ -874,7 +1056,11 @@ function commandGuard(args) {
     fail("guard: stdin is not valid JSON");
   }
   const event = normaliseEvent(parsed);
-  const root = findRoot(event.cwd || process.cwd());
+  const root = gateRoot(event);
+  if (!root) {
+    out(JSON.stringify(noGateDecision()));
+    process.exit(0);
+  }
   const decision = guardFor(root, event);
   record(root, event, decision);
 
@@ -967,7 +1153,11 @@ function commandHook(args) {
     throw err;
   }
 
-  const root = findRoot(event.cwd);
+  const root = gateRoot(event);
+  if (!root) {
+    out(JSON.stringify(event.type === "tool.after" ? { continue: true, context: null } : noGateDecision()));
+    return;
+  }
   let decision;
   if (event.type === "prompt.submit") {
     const routed = routePrompt(root, event);
@@ -1017,6 +1207,8 @@ function commandCheck(args) {
   const checks = contract?.verify.length ? contract.verify : config.checks ?? [];
   if (!checks.length) fail("No checks configured. Add them to .ratchet/config.json or pass --verify at task start.");
   const report = runChecks(root, checks, { timeoutMs: Number(args.one("timeout", 120000)) });
+  // A coder contract may push only the commit this check certified.
+  report.head = headCommit(root);
   if (contract) saveChecks(root, contract.id, report);
   else writeJson(path.join(stateDir(root), "last-check.json"), report);
   for (const r of report.results) {
@@ -1072,6 +1264,12 @@ function resultFor(root, contract, checks, extra = {}) {
     counts: { files: state.files.size, writes: state.writes },
     observed: { events: readJsonl(eventsPath(root, contract.id)).length, writes: state.writes },
     amendments: (contract.checkAmendments ?? []).map((a) => ({ at: a.at, reason: a.reason, changes: a.changes })),
+    budgetAmendments: (contract.budgetAmendments ?? []).map((a) => ({
+      at: a.at,
+      reason: a.reason,
+      from: a.from,
+      to: a.to,
+    })),
     approvals: (contract.approvals ?? []).map((a) => ({ rule: a.rule, reason: a.reason, at: a.at })),
     checks: checks
       ? {
@@ -1084,6 +1282,22 @@ function resultFor(root, contract, checks, extra = {}) {
     git: gitFacts(root),
     ...extra,
   };
+}
+
+/**
+ * Paths a human or agent already accepted through `ratchet amend`. An amended
+ * check file is accounted for on the record even when the guard did not see the
+ * edit (a human touched it, or the test harness wrote it directly).
+ */
+function amendedPaths(contract) {
+  const out = new Set();
+  for (const amendment of contract.checkAmendments ?? []) {
+    for (const change of amendment.changes ?? []) {
+      const match = /^(?:changed|removed) check file: (.+)$/.exec(String(change));
+      if (match) out.add(match[1]);
+    }
+  }
+  return out;
 }
 
 function commandDone(args) {
@@ -1123,9 +1337,68 @@ function commandDone(args) {
     );
   }
 
+  // Evidence has to cover the tree, not just the check command. A non-git root
+  // has no diff, so observation is the only audit; a contract that observed no
+  // writes cannot certify work that happened outside it.
+  const observed = loadState(root, contract.id);
+  const gitKnown = changedPaths(root) !== null;
+  const amended = amendedPaths(contract);
+  const meaningful = changed.filter((p) => !isScratchPath(p));
+  // Every changed path needs an observed write or an amendment. A contract with
+  // one observed write used to certify a second, unobserved file as long as the
+  // zero-write check passed; the comparison is per path, not per run.
+  const unobserved = meaningful.filter((p) => !observed.files.has(p) && !amended.has(p));
+  let unobservedReason = null;
+  if (!contract.readOnly) {
+    if (!gitKnown && observed.writes === 0) {
+      fail(
+        [
+          `REFUSED: cannot audit ${root}: it is not a git repository and the guard observed 0 writes.`,
+          "Start the contract before editing so the guard records the write events,",
+          "or use --read-only for a contract that changes nothing.",
+        ].join("\n"),
+      );
+    }
+    if (gitKnown && unobserved.length) {
+      unobservedReason = flagValue(args, "allow-unobserved");
+      if (!unobservedReason) {
+        if (observed.writes === 0) {
+          fail(
+            [
+              `REFUSED: git reports ${unobserved.length} changed path(s) but the guard observed 0 writes:`,
+              ...unobserved.slice(0, 20).map((p) => `  ${p}`),
+              "These edits happened outside this contract. Start a contract that owns them, revert them,",
+              'or accept them on the record: ratchet done --allow-unobserved "why"',
+            ].join("\n"),
+          );
+        }
+        fail(
+          [
+            `REFUSED: ${unobserved.length} changed path(s) were not observed by the guard:`,
+            ...unobserved.slice(0, 20).map((p) => `  ${p}`),
+            "These edits happened outside this contract. Start a contract that owns them, revert them,",
+            'or accept them on the record: ratchet done --allow-unobserved "why"',
+          ].join("\n"),
+        );
+      }
+    }
+  }
+
   const result = resultFor(root, contract, checks, {
     verdict: "done",
     scopeAudit: { checkedAt: new Date().toISOString(), changed, outside },
+    ...(unobservedReason
+      ? {
+          exceptions: [
+            {
+              kind: "unobserved-writes",
+              at: new Date().toISOString(),
+              reason: unobservedReason,
+              paths: unobserved,
+            },
+          ],
+        }
+      : {}),
     ...(contract.requireBrief
       ? {
           requirements: {
@@ -1143,27 +1416,45 @@ function commandDone(args) {
   });
   const amendments = contract.checkAmendments ?? [];
   const briefAmendments = contract.requirementsAmendments ?? [];
+  const budgetAmendments = contract.budgetAmendments ?? [];
   const approvals = contract.approvals ?? [];
   writeJson(path.join(runDir(root, contract.id), "result.json"), result);
   clearCurrent(root, contract.id);
   out(`DONE  ${contract.id}`);
+  out(`role:    ${contract.role}${contract.readOnly ? " (read-only)" : ""}`);
+  out(`root:    ${contract.root ?? root}`);
+  out(`scope:   ${(contract.scope ?? []).join(", ") || "(none)"}`);
   out(`files: ${result.counts.files}  writes: ${result.counts.writes}`);
+  out(`verify:  ${(contract.verify ?? []).map((v) => v.cmd).join(" && ") || "(none)"}`);
   out(
     `checks: ${
       result.checks.results.length
-        ? result.checks.results.map((r) => `${r.id}=${r.status === 0 ? "pass" : "fail"}`).join(" ")
+        ? result.checks.results
+            .map((r) => `${r.id}=${r.status === 0 ? "pass" : "fail"} (exit ${r.status})`)
+            .join(" ")
         : "none (read-only)"
     }`,
   );
   if (amendments.length) out(`amended: ${amendments.map((a) => a.reason).join("; ")}`);
+  if (budgetAmendments.length) {
+    out(`budgets amended: ${budgetAmendments.map((a) => a.reason).join("; ")}`);
+  }
   if (briefAmendments.length) {
     out(`requirements amended: ${briefAmendments.map((a) => a.reason).join("; ")}`);
   }
   if (approvals.length) out(`approved: ${approvals.map((a) => `${a.rule} (${a.reason})`).join("; ")}`);
-  out(`changed: ${result.git.changed ?? "?"} file(s)`);
-  if (!contract.readOnly && result.counts.writes === 0) {
-    out("WARN  the guard observed 0 writes. Scope was not enforced for this run; only the check surface was.");
-    out("      wire the harness: ratchet install --harness opencode --project");
+  if (gitKnown) {
+    out(
+      `changed: ${changed.length} path(s), all in scope (${changed.length - unobserved.length} observed, ${unobserved.length} unobserved)`,
+    );
+    for (const p of changed.slice(0, 10)) out(`  ${p}`);
+    if (changed.length > 10) out(`  ... ${changed.length - 10} more`);
+    if (unobservedReason) {
+      out(`allowed: ${unobserved.length} unobserved path(s): ${unobservedReason}`);
+    }
+  } else {
+    out(`changed: ${observed.files.size} observed path(s), all in scope (no git)`);
+    for (const p of [...observed.files].slice(0, 10)) out(`  ${p}`);
   }
   const remaining = liveRuns(root);
   if (remaining.length) {
@@ -1849,6 +2140,7 @@ function commandStatus(args) {
   }
   if (contract) {
     out(`started: ${contract.createdAt}  (${formatAge(contract.createdAt)})`);
+    out(`root:    ${contract.root ?? root}`);
     out(`session: ${describeSession(contract)}`);
   }
   // The one-contract rule was repo-scoped. Multi-session mode is a bridge,
@@ -2282,8 +2574,10 @@ usage:
   ratchet init [--force]
   ratchet brief [--init] [--check] [--from <file>] [--force]  # requirements intake
   ratchet task start [--session <id>] [--user] --role coder --goal "..." --scope "src/**" [--scope "tests/**"] [--max-files N] [--max-writes N] [--verify "npm test"] [--require-brief] [--require-clean] [--pstack] [--bend] [--force]
+  ratchet task start --role deploy --goal "ship main" --verify "gh run watch"
   ratchet task status [--session <id>]
   ratchet task bind --session <child-id> [--run <id> | --lead <session-id>]
+  ratchet task escalate --max-writes N --reason "..."
   ratchet report [--session <id>] [--json]    # allow/deny trail for the current run
   ratchet evidence [--run <id> | --session <id>] [--ci] [--json]  # the run certificate: checks, changes, exceptions
   ratchet digest [--limit N] [--thread <id>] [--root <path>] [--ci] [--json]  # rollup per project, optionally one thread

@@ -58,12 +58,61 @@ function isFile(p) {
   }
 }
 
-/** Walk up from a file or directory to the nearest ratchet-enabled repo. */
+/** Nearest ancestor with a `.git` entry. A worktree's `.git` is a file. */
+function repoBoundary(start) {
+  let dir = path.resolve(start || process.cwd());
+  if (isFile(dir)) dir = path.dirname(dir);
+  for (;;) {
+    if (fs.existsSync(path.join(dir, ".git"))) return dir;
+    const parent = path.dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+}
+
+/**
+ * The main checkout for a git worktree, or the repo itself. A worktree's
+ * `.git` file names `<main>/.git/worktrees/<name>`; a submodule names
+ * `<main>/.git/modules/<name>` and is its own repo, not a worktree.
+ */
+function mainCheckout(repo) {
+  const dotgit = path.join(repo, ".git");
+  try {
+    if (fs.statSync(dotgit).isDirectory()) return repo;
+  } catch {
+    return null;
+  }
+  let text = "";
+  try {
+    text = fs.readFileSync(dotgit, "utf8");
+  } catch {
+    return null;
+  }
+  const match = /^gitdir:\s*(.+)$/m.exec(text);
+  if (!match) return null;
+  const parts = path.resolve(repo, match[1].trim()).split(/[\\/]+/);
+  const at = parts.lastIndexOf(".git");
+  if (at <= 0 || parts[at + 1] !== "worktrees" || !parts[at + 2]) return null;
+  return parts.slice(0, at).join(path.sep) || path.sep;
+}
+
+/**
+ * Walk up from a file or directory to the nearest ratchet-enabled repo, but
+ * never past that repo's boundary. A worktree with no `.ratchet` of its own is
+ * gated only when its main checkout is configured; it must never inherit
+ * `$HOME/.ratchet` from a user-level contract.
+ */
 function findRepoRoot(start) {
+  const repo = repoBoundary(start);
   let dir = path.resolve(start || process.cwd());
   if (isFile(dir)) dir = path.dirname(dir);
   for (;;) {
     if (fs.existsSync(path.join(dir, ".ratchet", "config.json"))) return dir;
+    if (repo && dir === repo) {
+      const main = mainCheckout(repo);
+      const inherited = main && main !== repo && fs.existsSync(path.join(main, ".ratchet", "config.json"));
+      return inherited ? repo : null;
+    }
     const parent = path.dirname(dir);
     if (parent === dir) return null;
     dir = parent;
@@ -116,17 +165,26 @@ function targetsOf(tool, args, base) {
  * case a global install stays silent.
  */
 function rootFor(tool, args, base) {
-  const roots = targetsOf(tool, args, base)
+  const targets = targetsOf(tool, args, base);
+  const roots = targets
     .map((target) => findRepoRoot(target))
     .filter(Boolean);
   const live = (root) => Boolean(root) && fs.existsSync(path.join(root, ".ratchet", "current"));
   const gitRepo = (root) => Boolean(root) && fs.existsSync(path.join(root, ".git"));
+  // A target inside a checkout with no `.ratchet` is ungated. It must not fall
+  // through to the session's root, which may be a user-level contract.
+  const ungatedRepo = targets.some((target) => {
+    const repo = repoBoundary(target);
+    return Boolean(repo) && !fs.existsSync(path.join(repo, ".ratchet", "config.json"));
+  });
 
   // Bash: the first target is the command's real cwd (`cd` before workdir),
   // so its repo wins even if a broader user-scope root is live. An idle
   // user-scope .ratchet (no .git, no current) is inert: research from $HOME
   // must not be treated as an unstarted code task.
   if (tool !== "write") {
+    const firstTarget = targets[0];
+    if (firstTarget && !findRepoRoot(firstTarget) && repoBoundary(firstTarget)) return null;
     const first = roots[0];
     if (first && (gitRepo(first) || live(first))) return first;
     const baseRoot = findRepoRoot(base);
@@ -134,18 +192,24 @@ function rootFor(tool, args, base) {
     return null;
   }
 
-  // Writes: a live target root is the contract; otherwise an idle git repo is
-  // still guarded so the refusal is "start a contract", not a silent write.
-  const liveRoot = roots.find(live);
-  if (liveRoot) return liveRoot;
-  const repoRoot = roots.find(gitRepo);
-  if (repoRoot) return repoRoot;
+  // Writes: a checkout's own contract outranks a user-level one. A file under
+  // $HOME may match the home contract while another repo is live; the repo wins
+  // because it is the session's actual boundary.
+  const repoRoots = roots.filter(gitRepo);
+  if (repoRoots.length) {
+    const liveRepo = repoRoots.find(live);
+    return liveRepo ?? repoRoots[0];
+  }
 
-  // A write/edit outside every repo is only guarded when the session repo has
-  // a live contract. Then the guard sees the absolute path and refuses it
-  // consistently with Bash. With no live contract, stay out.
+  // Another checkout's unconfigured worktree: no gate, and no home fallback.
+  if (ungatedRepo) return null;
+
+  // No repository target. The session's own live root decides first, then a
+  // configured user-level ancestor that genuinely owns the path.
   const baseRoot = findRepoRoot(base);
   if (live(baseRoot)) return baseRoot;
+  const liveRoot = roots.find(live);
+  if (liveRoot) return liveRoot;
   return null;
 }
 

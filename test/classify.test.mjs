@@ -152,7 +152,11 @@ test("classify: hard deny wins", () => {
   assert.equal(classifyBash("rm -rf ~").hardDeny, true);
   assert.equal(classifyBash("rm -rf /tmp/scratch").hardDeny, false);
   assert.equal(classifyBash("git push --force origin main").hardDeny, true);
-  assert.equal(classifyBash("git push --force-with-lease origin main").hardDeny, false);
+  assert.equal(classifyBash("git push --force-with-lease origin main").hardDeny, true);
+  assert.equal(classifyBash("git push --force-with-lease=main:base origin main").hardDeny, true);
+  assert.equal(classifyBash("git push --force-if-includes origin main").hardDeny, true);
+  assert.equal(classifyBash("git push origin +main").hardDeny, true);
+  assert.equal(classifyBash("git push origin main").hardDeny, false);
   assert.equal(classifyBash("git reset --hard HEAD~1").hardDeny, true);
 });
 
@@ -186,7 +190,8 @@ test("classify: hard rules still catch the real commands", () => {
   assert.equal(withDir.hardDeny, true);
 
   const lease = classifyBash("git push --force-with-lease origin main");
-  assert.equal(lease.hardDeny, false);
+  assert.equal(lease.hardDeny, true);
+  assert.equal(lease.hardRule, "force-push");
 
   const shell = classifyBash("sh -c 'git push --force origin main'");
   assert.equal(shell.hardDeny, true);

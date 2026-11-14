@@ -12,6 +12,12 @@ function session(t) {
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   spawnSync("git", ["init", "-q"], { cwd: dir });
   fs.writeFileSync(path.join(dir, "check.mjs"), "process.exit(0)\n");
+  spawnSync("git", ["add", "-A"], { cwd: dir });
+  spawnSync(
+    "git",
+    ["-c", "user.email=test@example.com", "-c", "user.name=test", "-c", "commit.gpgsign=false", "commit", "-qm", "base"],
+    { cwd: dir },
+  );
   return dir;
 }
 
@@ -131,13 +137,14 @@ test("task start --force: replaces a live contract and marks it abandoned", (t) 
   assert.match(result.reason, /superseded/);
 });
 
-test("done: warns when the guard observed no writes", (t) => {  const dir = session(t);
+test("done: a check-only contract certifies without inventing writes", (t) => {
+  const dir = session(t);
   assert.equal(ratchet(dir, ["init"]).status, 0);
   start(dir);
   assert.equal(ratchet(dir, ["check"]).status, 0);
 
   const done = ratchet(dir, ["done"]);
   assert.equal(done.status, 0, done.stderr);
-  assert.match(done.stdout, /guard observed 0 writes/);
-  assert.match(done.stdout, /ratchet install --harness opencode/);
+  assert.match(done.stdout, /changed: 0 path\(s\), all in scope/);
+  assert.doesNotMatch(done.stdout, /guard observed 0 writes/);
 });
