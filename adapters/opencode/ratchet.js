@@ -292,25 +292,47 @@ async function decideOrThrow(type, tool, event, args, root) {
 export default {
   id: "ratchet",
   setup: async (ctx) => {
-    const homes = [
+    const uniquePaths = (values) =>
+      [...new Set(values.filter((value) => typeof value === "string" && value))];
+    const homes = uniquePaths([
       ctx?.location?.directory,
       ctx?.location?.project?.directory,
       typeof ctx?.worktree === "string" ? ctx.worktree : null,
       typeof ctx?.directory === "string" ? ctx.directory : null,
-    ].filter((value) => typeof value === "string" && value);
+    ]);
     const fallback = homes[0] ?? process.cwd();
 
     const baseFor = (event, args) => event.cwd ?? args.workdir ?? fallback;
+
+    /**
+     * A delegate has no target path. Prefer the thread's project directory over
+     * the app workspace: T3 can root the instance at $HOME and still know the
+     * project, and a home-level contract must not decide another repo's brief.
+     * The first candidate that resolves a configured repo wins.
+     */
+    const delegateRootFor = (event, args) => {
+      const bases = uniquePaths([
+        event.cwd,
+        args.workdir,
+        ctx?.location?.project?.directory,
+        ...homes,
+      ]);
+      for (const base of bases) {
+        const root = rootFor("delegate", args, base);
+        if (root) return root;
+      }
+      return null;
+    };
 
     await ctx.tool.hook("execute.before", async (event) => {
       const name = String(event?.tool ?? "");
       const args = event?.input ?? {};
       const base = baseFor(event, args);
 
-      // A delegate has no target path, so it is rooted like a read: the
-      // session directory, or a live root above it. The brief is the input.
+      // A delegate has no target path, so its repo comes from the thread, not
+      // from a path in the call. The brief is the input.
       if (DELEGATE.has(name.toLowerCase())) {
-        const root = rootFor("delegate", args, base);
+        const root = delegateRootFor(event, args);
         if (!root) return;
         await decideOrThrow("delegate.before", name, event, args, root);
         return;
