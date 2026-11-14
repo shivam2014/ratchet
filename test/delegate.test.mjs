@@ -168,6 +168,49 @@ test("delegate: an angle bracket inside a real answer is content", () => {
   assert.ok(parsed.lengths.walls > 0);
 });
 
+test("delegate: a block indented with its fence still parses", () => {
+  const parsed = parseDelegateBrief(
+    [
+      "Context first.",
+      "",
+      "  ```delegate",
+      "  goal: ship the parser",
+      "  walls:",
+      "    - do not change tool.before",
+      "  verify: npm test",
+      "  open: none: mechanical",
+      "  ```",
+    ].join("\n"),
+  );
+  assert.equal(parsed.found, true);
+  assert.equal(parsed.closed, true);
+  assert.deepEqual(parsed.missing, []);
+  assert.equal(parsed.openNone, true);
+});
+
+test("delegate: an indented block with a missing field names only that field", () => {
+  const parsed = parseDelegateBrief(
+    ["  ```delegate", "  goal: ship", "  walls: none broken", "  ```"].join("\n"),
+  );
+  assert.deepEqual(parsed.missing, ["verify", "open"]);
+});
+
+test("delegate: a sample indented past the fence stays inside the wall", () => {
+  const parsed = parseDelegateBrief(
+    [
+      "  ```delegate",
+      "  goal: ship",
+      "  walls:",
+      "      verify: this is a sample",
+      "  verify: npm test",
+      "  open: none: mechanical",
+      "  ```",
+    ].join("\n"),
+  );
+  assert.deepEqual(parsed.missing, []);
+  assert.ok(parsed.lengths.walls > "ship".length);
+});
+
 test("delegate: a complete brief is allowed and the decision keeps no prompt text", () => {
   const decision = delegateDecision(null, {
     input: { prompt: BRIEF, agent: "explore", description: "probe the guard" },

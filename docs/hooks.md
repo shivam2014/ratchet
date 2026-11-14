@@ -85,6 +85,10 @@ open: <what the delegate must investigate and may push back on, or "none: <why>"
 ```
 ````
 
+The block may be indented with its fence, for example inside a list item, and
+its fields align with the fence. A shorter fence inside the block is content, so
+open the block with more backticks than any fence you quote inside `walls`.
+
 `open: none: <why>` is allowed and recorded. It is the honest declaration for a
 mechanical task, and the guard does not guess intent from prose. A missing block,
 or a field that is empty or only a placeholder (`TBD`, `TODO`, `?`, `-`), is a
