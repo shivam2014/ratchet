@@ -57,6 +57,7 @@ import { buildDigest } from "../lib/digest.mjs";
 import { ciStatus, commitForRun } from "../lib/ci.mjs";
 import { architectureCheck } from "../lib/architecture.mjs";
 import { APPROVABLE_RULES } from "../lib/classify.mjs";
+import { DELEGATE_RULE } from "../lib/delegate.mjs";
 import { detectSandbox, quote as shellQuote, runSandboxed } from "../lib/sandbox.mjs";
 import { routePrompt } from "../lib/route.mjs";
 import { rootForEvent, repoBoundary } from "../lib/roots.mjs";
@@ -1237,7 +1238,9 @@ function commandHook(args) {
       created: routed.created,
     };
     appendEvent(root, event, decision);
-  } else if (event.type === "tool.before") {
+  } else if (event.type === "tool.before" || event.type === "delegate.before") {
+    // One policy entry, one recorder: a delegate row sits next to tool rows in
+    // the run's events.jsonl and reaches report and evidence the same way.
     decision = guardFor(root, event);
     record(root, event, decision);
   } else if (event.type === "tool.after") {
@@ -1693,8 +1696,9 @@ function commandApprove(args) {
   assertLeadOwner(contract, sessionId, "approve");
   const rule = String(args.one("rule", "")).trim();
   const reason = String(args.one("reason", "")).trim();
-  if (!rule) fail(`approve needs --rule <${[...APPROVABLE_RULES].join("|")}>`);
-  if (!APPROVABLE_RULES.has(rule)) fail(`rule ${rule} cannot be approved. Approvable: ${[...APPROVABLE_RULES].join(", ")}`);
+  const approvable = [...APPROVABLE_RULES, DELEGATE_RULE];
+  if (!rule) fail(`approve needs --rule <${approvable.join("|")}>`);
+  if (!approvable.includes(rule)) fail(`rule ${rule} cannot be approved. Approvable: ${approvable.join(", ")}`);
   if (!reason) fail('approve needs --reason "..." so the audit trail records who approved it');
   const approvals = contract.approvals ?? [];
   if (approvals.some((entry) => entry.rule === rule)) fail(`rule ${rule} is already approved for ${contract.id}`);
@@ -2489,11 +2493,67 @@ function commandPrompt(args) {
   out(briefText(root, contract));
 }
 
+/**
+ * A delegate row's reason is a teaching message for the model. A human reading
+ * the report needs the fact, so the structured record supplies the line.
+ */
+function reportReason(entry) {
+  const delegate = entry.delegate;
+  if (!delegate) return entry.reason ? `  — ${entry.reason}` : "";
+  if (delegate.resume) return "  — resume";
+  if (delegate.approved) return "  — waived by approval";
+  if (Array.isArray(delegate.missing) && delegate.missing.length) {
+    return `  — brief missing: ${delegate.missing.join(", ")}`;
+  }
+  if (delegate.open_none) return "  — open: none";
+  return "";
+}
+
+/** Decisions with no contract. They are the only trail an idle repo has. */
+function printUnbound(unbound) {
+  out("");
+  out(`unbound: ${unbound.length} decision(s) outside a contract`);
+  for (const e of unbound.slice(-20)) {
+    const detail = e.delegate?.description || (e.paths ?? []).join(", ") || "-";
+    out(`${String(e.decision).toUpperCase().padEnd(5)} ${String(e.tool).padEnd(6)} ${detail}${reportReason(e)}`);
+  }
+}
+
 function commandReport(args) {
   const root = findRoot(process.cwd());
   // After done the pointer is released, so fall back to the newest run.
   const contract = contractForSession(root, flagValue(args, "session")) ?? latestRun(root);
-  if (!contract) fail("No run found. Start one with: ratchet task start --role coder --goal \"...\" --scope \"src/**\"");
+  // Decisions made while no contract was live have no run to attach to. They
+  // are the only trail an idle repo has, so report prints them without a run.
+  const unbound = readJsonl(path.join(stateDir(root), "events.jsonl"));
+  if (!contract) {
+    if (!unbound.length) {
+      fail('No run found. Start one with: ratchet task start --role coder --goal "..." --scope "src/**"');
+    }
+    if (args.has("json")) {
+      const empty = (predicate) => unbound.filter(predicate).length;
+      out(
+        JSON.stringify(
+          {
+            summary: {
+              id: null,
+              allow: empty((e) => e.decision === "allow"),
+              deny: empty((e) => e.decision === "deny"),
+              unresolved: empty((e) => e.unresolved),
+            },
+            checks: null,
+            events: unbound,
+          },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+    out("run:     (none)");
+    printUnbound(unbound);
+    return;
+  }
   const events = readJsonl(eventsPath(root, contract.id));
   const checks = readJson(checksPath(root, contract.id), null);
   const summary = {
@@ -2513,22 +2573,13 @@ function commandReport(args) {
   out(`checks:  ${checks ? `${checks.ok ? "pass" : "fail"} (${checks.ranAt})` : "not run"}`);
   out("");
   for (const e of events) {
-    const paths = (e.paths ?? []).join(", ") || "-";
-    const reason = e.reason ? `  — ${e.reason}` : "";
-    out(`${e.decision.toUpperCase().padEnd(5)} ${String(e.tool).padEnd(6)} ${paths}${reason}`);
+    // A delegate row names the task it tried to hand off, not a path.
+    const detail = e.delegate?.description || (e.paths ?? []).join(", ") || "-";
+    out(`${e.decision.toUpperCase().padEnd(5)} ${String(e.tool).padEnd(6)} ${detail}${reportReason(e)}`);
   }
 
   // Decisions made while no contract was live have no run to attach to.
-  const unbound = readJsonl(path.join(stateDir(root), "events.jsonl"));
-  if (unbound.length) {
-    out("");
-    out(`unbound: ${unbound.length} decision(s) outside a contract`);
-    for (const e of unbound.slice(-20)) {
-      const paths = (e.paths ?? []).join(", ") || "-";
-      const reason = e.reason ? `  — ${e.reason}` : "";
-      out(`${String(e.decision).toUpperCase().padEnd(5)} ${String(e.tool).padEnd(6)} ${paths}${reason}`);
-    }
-  }
+  if (unbound.length) printUnbound(unbound);
 
   const outside = taskScopeViolations(root, contract);
   if (outside.length) {

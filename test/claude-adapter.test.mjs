@@ -320,3 +320,45 @@ test("doctor: verifies every claude lifecycle hook", (t) => {
   assert.equal(broken.status, 1, broken.stdout + broken.stderr);
   assert.match(broken.stdout, /FAIL\s+claude Stop hook/);
 });
+
+test("claude adapter: Task is checked as a delegate and a patch list is refused", (t) => {
+  const dir = repo(t);
+  assert.equal(ratchet(dir, ["init"]).status, 0);
+  start(dir, "claude delegate");
+  const denied = claude(dir, {
+    hook_event_name: "PreToolUse",
+    tool_name: "Task",
+    tool_input: { description: "patch list", prompt: "MUST FIX\nlib/a.js:12 rename it\nlib/b.js:9 delete it" },
+  });
+  const payload = JSON.parse(denied.stdout);
+  assert.equal(payload.hookSpecificOutput.permissionDecision, "deny");
+  assert.match(payload.hookSpecificOutput.permissionDecisionReason, /Delegate refused/);
+
+  const row = rows(dir).find((entry) => entry.op === "delegate");
+  assert.equal(row.decision, "deny");
+  assert.equal(row.tool, "Task");
+});
+
+test("claude adapter: a complete Task brief is silent and recorded", (t) => {
+  const dir = repo(t);
+  assert.equal(ratchet(dir, ["init"]).status, 0);
+  start(dir, "claude delegate");
+  const prompt = [
+    "```delegate",
+    "goal: review the adapter",
+    "walls: do not change tool.before",
+    "verify: npm test",
+    "open: distinguish Task from Write",
+    "```",
+  ].join("\n");
+  const allowed = claude(dir, {
+    hook_event_name: "PreToolUse",
+    tool_name: "Task",
+    tool_input: { description: "review", prompt },
+  });
+  assert.equal(allowed.stdout, "");
+
+  const row = rows(dir).find((entry) => entry.op === "delegate");
+  assert.equal(row.decision, "allow");
+  assert.equal(row.paths.length, 0);
+});

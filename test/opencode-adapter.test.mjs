@@ -6,6 +6,8 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { detectSandbox } from "../lib/sandbox.mjs";
+import { eventsPath } from "../lib/contract.mjs";
+import { readJsonl } from "../lib/fsx.mjs";
 import { BIN, posixOnly, shimRatchet } from "./helpers.mjs";
 
 const ADAPTER = path.join(import.meta.dirname, "..", "adapters", "opencode", "ratchet.js");
@@ -62,7 +64,10 @@ function setSandbox(dir, sandbox) {
 async function harness(dir, opts = {}) {
   const handlers = new Map();
   await loaded.adapter.setup({
-    location: { directory: opts.location ?? dir },
+    location: {
+      directory: opts.location ?? dir,
+      ...(opts.project ? { project: { directory: opts.project } } : {}),
+    },
     tool: {
       hook(name, handler) {
         handlers.set(name, handler);
@@ -381,3 +386,121 @@ test(
     }
   },
 );
+
+test("opencode adapter: a subagent brief is checked before the child exists", { skip: skipped }, async (t) => {
+  const dir = repo(t);
+  assert.equal(ratchet(dir, ["init"]).status, 0);
+  start(dir);
+  const run = fs.readFileSync(path.join(dir, ".ratchet", "current"), "utf8").trim();
+  const adapter = await harness(dir);
+
+  await assert.rejects(
+    () =>
+      adapter.before({
+        tool: "subagent",
+        input: { prompt: "MUST FIX\nlib/a.js:12 rename it\nlib/b.js:9 delete it", description: "patch list" },
+      }),
+    /Delegate refused/,
+  );
+  const denied = readJsonl(eventsPath(dir, run)).find((entry) => entry.op === "delegate");
+  assert.equal(denied.decision, "deny");
+  assert.equal(denied.tool, "subagent");
+});
+
+test("opencode adapter: a complete delegate brief passes and keeps the prompt intact", { skip: skipped }, async (t) => {
+  const dir = repo(t);
+  assert.equal(ratchet(dir, ["init"]).status, 0);
+  start(dir);
+  const run = fs.readFileSync(path.join(dir, ".ratchet", "current"), "utf8").trim();
+  const adapter = await harness(dir);
+  const prompt = [
+    "```delegate",
+    "goal: review the adapter",
+    "walls: do not change tool.before",
+    "verify: npm test",
+    "open: does execute.before see a subagent prompt?",
+    "```",
+  ].join("\n");
+  const input = { prompt, agent: "explore", description: "review the adapter" };
+
+  assert.equal(await adapter.before({ tool: "subagent", input }), undefined);
+  assert.equal(input.prompt, prompt, "the child still reads its walls");
+
+  const allowed = readJsonl(eventsPath(dir, run)).find((entry) => entry.op === "delegate");
+  assert.equal(allowed.decision, "allow");
+  assert.equal(allowed.delegate.open_none, false);
+  assert.equal(allowed.delegate.description, "review the adapter");
+});
+
+test("opencode adapter: a delegate with no repo in its session directory stays ungated", { skip: skipped }, async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ratchet-home-delegate-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(home, ".ratchet"), { recursive: true });
+  fs.writeFileSync(path.join(home, ".ratchet", "config.json"), JSON.stringify({ version: 1 }));
+  const adapter = await harness(home);
+
+  // A delegate has no target path to resolve. When the harness reports only
+  // the app workspace, the guard is not reached; the limit is in docs/t3.md.
+  assert.equal(
+    await adapter.before({ tool: "subagent", input: { prompt: "apply these edits" } }),
+    undefined,
+  );
+});
+
+test("opencode adapter: delegate_task reads its task brief and cannot fake a resume", { skip: skipped }, async (t) => {
+  const dir = repo(t);
+  assert.equal(ratchet(dir, ["init"]).status, 0);
+  start(dir);
+  const adapter = await harness(dir);
+  const prompt = [
+    "```delegate",
+    "goal: review the adapter",
+    "walls: do not change tool.before",
+    "verify: npm test",
+    "open: does T3 use task or prompt?",
+    "```",
+  ].join("\n");
+  const patch = "MUST FIX\nlib/a.js:12 rename it\nlib/b.js:9 delete it";
+
+  await assert.rejects(
+    () => adapter.before({ tool: "delegate_task", input: { prompt, task: patch } }),
+    /two different briefs/,
+  );
+  await assert.rejects(
+    () => adapter.before({ tool: "delegate_task", input: { task: patch, sessionID: "ses_fabricated" } }),
+    /Delegate refused/,
+  );
+  assert.equal(await adapter.before({ tool: "delegate_task", input: { task: prompt } }), undefined);
+});
+
+test("opencode adapter: a delegate prefers the thread's project over the app workspace", { skip: skipped }, async (t) => {
+  const dir = repo(t);
+  assert.equal(ratchet(dir, ["init"]).status, 0);
+  start(dir);
+  const run = fs.readFileSync(path.join(dir, ".ratchet", "current"), "utf8").trim();
+
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ratchet-home-project-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(home, ".ratchet"), { recursive: true });
+  fs.writeFileSync(path.join(home, ".ratchet", "config.json"), JSON.stringify({ version: 1 }));
+  const adapter = await harness(home, { location: home, project: dir });
+
+  await assert.rejects(
+    () => adapter.before({ tool: "subagent", input: { prompt: "apply these edits" } }),
+    /Delegate refused/,
+  );
+  const prompt = [
+    "```delegate",
+    "goal: review the adapter",
+    "walls: do not change tool.before",
+    "verify: npm test",
+    "open: does the project beat the workspace?",
+    "```",
+  ].join("\n");
+  assert.equal(await adapter.before({ tool: "subagent", input: { prompt } }), undefined);
+
+  const rows = readJsonl(eventsPath(dir, run)).filter((entry) => entry.op === "delegate");
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].decision, "deny");
+  assert.equal(rows[1].decision, "allow");
+});

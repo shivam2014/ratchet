@@ -178,3 +178,33 @@ test("evidence: an observed write makes the same git change certifiable", (t) =>
   assert.match(done.stdout, /verify:  node --version/);
   assert.match(done.stdout, /verify-1=pass \(exit 0\)/);
 });
+
+function guardDelegate(cwd, prompt, sessionId = "evidence-session") {
+  return spawnSync(process.execPath, [BIN, "hook"], {
+    cwd,
+    encoding: "utf8",
+    input: JSON.stringify({
+      type: "delegate.before",
+      harness: "test",
+      session_id: sessionId,
+      tool: "subagent",
+      input: { prompt, description: "probe" },
+      cwd,
+    }),
+  });
+}
+
+test("evidence: delegate rows are counted apart from writes", (t) => {
+  const root = dir(t, "ratchet-evidence-delegate-");
+  assert.equal(ratchet(root, ["init"]).status, 0);
+  assert.equal(start(root).status, 0);
+  const brief = ["```delegate", "goal: a", "walls: b", "verify: c", "open: none: mechanical", "```"].join("\n");
+  assert.equal(guardDelegate(root, brief).status, 0);
+  assert.equal(guardDelegate(root, "apply these edits").status, 2);
+
+  const result = JSON.parse(ratchet(root, ["evidence", "--json"]).stdout);
+  assert.equal(result.guard.delegates.total, 2);
+  assert.equal(result.guard.delegates.denied, 1);
+  assert.equal(result.guard.delegates.openNone, 1);
+  assert.equal(result.guard.delegates.resumes, 0);
+});

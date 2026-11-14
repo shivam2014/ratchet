@@ -19,8 +19,10 @@
  * guard and is denied with "No active task contract" instead of slipping
  * through until the next `task start`.
  *
- * MCP tools and subagent calls may bypass this hook in some OpenCode versions,
- * so CI and git remain the authority.
+ * MCP tools may bypass this hook in some OpenCode versions, so CI and git
+ * remain the authority. A subagent call is checked before the child session
+ * exists: the guard sees the brief, so a delegated task cannot be a patch list
+ * with no walls.
  */
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -29,6 +31,7 @@ import path from "node:path";
 const WRITE = new Set(["write", "edit", "patch", "multiedit", "apply_patch", "notebookedit", "str_replace"]);
 const BASH = new Set(["bash", "shell", "exec", "run"]);
 const READ = new Set(["read", "grep", "glob", "list", "webfetch", "websearch", "fetch", "ls"]);
+const DELEGATE = new Set(["subagent", "delegate_task"]);
 const TARGET_KEYS = ["filePath", "file_path", "path", "file", "target"];
 
 function resolveBin() {
@@ -270,25 +273,75 @@ function payloadFor(type, tool, event, args, root) {
   };
 }
 
+/**
+ * One guard call, one deny path. Fail closed: only an exit-0 response that
+ * explicitly allows the call opens the door; a crash, a deny, or unparseable
+ * output blocks, and the harness shows the reason to the model.
+ */
+async function decideOrThrow(type, tool, event, args, root) {
+  const result = await runHook(payloadFor(type, tool, event, args, root), root);
+  if (result.error) throw new Error(`[ratchet] ${result.error}`);
+  if (result.status !== 0 || result.decision?.allow !== true) {
+    const detail = result.decision?.reason ?? result.stderr.replace(/^\[ratchet\]\s*/, "");
+    const reason = detail || (result.status === 0 ? "guard returned no decision" : `guard exited ${result.status} without a decision`);
+    throw new Error(`[ratchet] ${reason}`);
+  }
+  return result.decision;
+}
+
 export default {
   id: "ratchet",
   setup: async (ctx) => {
-    const homes = [
+    const uniquePaths = (values) =>
+      [...new Set(values.filter((value) => typeof value === "string" && value))];
+    const homes = uniquePaths([
       ctx?.location?.directory,
       ctx?.location?.project?.directory,
       typeof ctx?.worktree === "string" ? ctx.worktree : null,
       typeof ctx?.directory === "string" ? ctx.directory : null,
-    ].filter((value) => typeof value === "string" && value);
+    ]);
     const fallback = homes[0] ?? process.cwd();
 
     const baseFor = (event, args) => event.cwd ?? args.workdir ?? fallback;
 
+    /**
+     * A delegate has no target path. Prefer the thread's project directory over
+     * the app workspace: T3 can root the instance at $HOME and still know the
+     * project, and a home-level contract must not decide another repo's brief.
+     * The first candidate that resolves a configured repo wins.
+     */
+    const delegateRootFor = (event, args) => {
+      const bases = uniquePaths([
+        event.cwd,
+        args.workdir,
+        ctx?.location?.project?.directory,
+        ...homes,
+      ]);
+      for (const base of bases) {
+        const root = rootFor("delegate", args, base);
+        if (root) return root;
+      }
+      return null;
+    };
+
     await ctx.tool.hook("execute.before", async (event) => {
-      const tool = toolKind(event?.tool);
+      const name = String(event?.tool ?? "");
+      const args = event?.input ?? {};
+      const base = baseFor(event, args);
+
+      // A delegate has no target path, so its repo comes from the thread, not
+      // from a path in the call. The brief is the input.
+      if (DELEGATE.has(name.toLowerCase())) {
+        const root = delegateRootFor(event, args);
+        if (!root) return;
+        await decideOrThrow("delegate.before", name, event, args, root);
+        return;
+      }
+
+      const tool = toolKind(name);
       if (tool === "read" || tool === "other") return;
 
-      const args = event?.input ?? {};
-      const root = rootFor(tool, args, baseFor(event, args));
+      const root = rootFor(tool, args, base);
       // No .ratchet/config.json anywhere in this call's path: another agent's
       // repo, or a plain directory. Stay out of it.
       if (!root) return;
@@ -302,21 +355,12 @@ export default {
         /(?:^|[\s;&|()])ratchet\s+(?:task\s+start|init)\b/.test(String(args.command ?? ""))
       ) return;
 
-      const result = await runHook(payloadFor("tool.before", tool, event, args, root), root);
-      if (result.error) throw new Error(`[ratchet] ${result.error}`);
-      // Fail closed. Only an exit-0 response that explicitly allows the call
-      // opens the door; a crash (exit 1), a deny (exit 2), or unparseable
-      // output blocks.
-      if (result.status !== 0 || result.decision?.allow !== true) {
-        const detail = result.decision?.reason ?? result.stderr.replace(/^\[ratchet\]\s*/, "");
-        const reason = detail || (result.status === 0 ? "guard returned no decision" : `guard exited ${result.status} without a decision`);
-        throw new Error(`[ratchet] ${reason}`);
-      }
+      const decision = await decideOrThrow("tool.before", tool, event, args, root);
 
       // 2.x runs the tool with the input returned from execute.before. The
       // runtime's own input-repair plugin rewrites event.input the same way, so
       // assigning the command here is a real rewrite, not a hint.
-      const sandbox = result.decision?.sandbox;
+      const sandbox = decision?.sandbox;
       if (tool === "bash" && sandbox?.enforced === true && typeof sandbox.command === "string" && sandbox.command) {
         if (event.input && typeof event.input === "object") event.input.command = sandbox.command;
         else args.command = sandbox.command;

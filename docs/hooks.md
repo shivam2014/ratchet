@@ -1,6 +1,6 @@
 # How Ratchet hooks a harness
 
-Ratchet has one adapter contract: a harness calls `ratchet guard` before a tool runs, and blocks the tool when the CLI exits 2.
+Ratchet has one adapter contract: a harness calls `ratchet guard` before a tool runs, and blocks the tool when the CLI exits 2. `guard` is the untyped endpoint the OpenCode 1.x adapter uses; every other adapter calls `ratchet hook`, which parses the same event and also carries typed events such as `delegate.before`.
 
 The hook is the delivery mechanism. The policy lives in the CLI and the contract on disk, so every harness gets the same rules.
 
@@ -11,11 +11,15 @@ model
   ↓
 harness tool dispatch
   ├── built-in write / edit / bash ──→ adapter hook ──→ ratchet guard ──→ allow / deny
-  ├── subagent ─────────────────────→ harness-dependent ──→ may bypass
+  ├── subagent ─────────────────────→ adapter hook ──→ delegate.before ──→ brief gate
   └── MCP tool ─────────────────────→ harness-dependent ──→ may bypass
                                               │
                                      git pre-commit ──→ CI required check ──→ merge blocked
 ```
+
+OpenCode 2.x, T3 Code, and Claude Code `Task` route the delegate call through
+the hook. Other harnesses still let a subagent start without the guard seeing
+the brief.
 
 ## Normalized event
 
@@ -41,6 +45,10 @@ The adapter sends one JSON object on stdin:
 | `read`, `grep`, `glob`, `Read` | `read` |
 | everything else | `other` |
 
+A delegate call (`subagent`, `delegate_task`, `Task`) is not mapped to a kind. It
+becomes the separate `delegate.before` event described below, which carries the
+brief instead of a path or a command.
+
 ## Decision
 
 `ratchet guard` prints:
@@ -50,6 +58,70 @@ The adapter sends one JSON object on stdin:
 ```
 
 and exits 0 or 2. The adapter turns exit 2 into the harness's block primitive.
+
+## Delegate briefs
+
+A delegated task is handed to another agent as a prompt. The child session does
+not exist yet when the hook runs, so the brief is the only thing to check, and
+it is the thing that matters. A delegate given a patch list has no room to
+investigate or push back.
+
+A delegate call is not a tool kind: it is its own event. OpenCode 2.x sends it
+for `subagent` and for an MCP `delegate_task`; Claude Code sends it for `Task`.
+The event is `delegate.before`, and it carries the same `input` as the call.
+
+The guard reads the brief from the field the tool declares: `prompt` for
+OpenCode's `subagent` and Claude's `Task`, `task` for T3's `delegate_task`. The
+other names are fallbacks. A call that carries two different briefs is refused,
+because the harness could start the child from either one. Then the brief needs
+one fenced block:
+
+````markdown
+```delegate
+goal: <the outcome in one sentence>
+walls: <what must not happen: paths, behaviours, regressions>
+verify: <the command or evidence that proves it>
+open: <what the delegate must investigate and may push back on, or "none: <why>">
+```
+````
+
+The block may be indented with its fence, for example inside a list item, and
+its fields align with the fence. A shorter fence inside the block is content, so
+open the block with more backticks than any fence you quote inside `walls`.
+
+`open: none: <why>` is allowed and recorded. It is the honest declaration for a
+mechanical task, and the guard does not guess intent from prose. Only the
+declaration is stored, as `open_none`; the text after `none:` is not, so the
+trail keeps its hash-only rule for prompt text. A missing block, or a field that
+is empty or only a placeholder (`TBD`, `TODO`, `?`, `-`), is a denial. The reason
+shows the template, so recovery is one rewrite.
+
+A follow-up to a running child carries the child's `sessionID`. That is a
+message, not a handoff: the child already has its brief, so the call is allowed
+and recorded as a resume with the child session id.
+
+The decision is recorded like a tool decision, with `op: "delegate"` and a
+`delegate` object in the row: target agent, description, brief hash and length,
+per-field lengths, and `open_none`. The brief text never reaches the trail.
+`ratchet report` prints the row next to tool rows, and `ratchet evidence` counts
+it under `guard.delegates`. With no live contract the row lands in
+`.ratchet/events.jsonl`, and `ratchet report` shows it under `unbound`, even
+when the repo has no run yet.
+
+A contract may waive the block once, on the record:
+
+```bash
+ratchet approve --rule delegate-brief --reason "external brief format"
+```
+
+The waiver is an approval on the contract, so it appears in `ratchet evidence`
+under exceptions.
+
+What this does not do: it does not inspect prose for the shape of a patch list,
+and it cannot make the child capable. A lead that fills the four fields and
+still prescribes every edit has satisfied the gate. The block makes the brief
+legible and puts the missing walls on the record, which is the part a guard can
+hold.
 
 ## Write fence
 
@@ -123,7 +195,7 @@ Install with `ratchet sync --install`, or `ratchet install --harness opencode --
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Write|Edit|MultiEdit|Bash",
+        "matcher": "Write|Edit|MultiEdit|Bash|Task",
         "hooks": [
           { "type": "command", "command": "/path/to/node /path/to/ratchet/adapters/claude/hook.mjs" }
         ]
@@ -133,7 +205,7 @@ Install with `ratchet sync --install`, or `ratchet install --harness opencode --
 }
 ```
 
-The adapter no-ops outside a repo with `.ratchet/current`, so a user-level install never touches unrelated projects. Inside a contract it forwards the raw hook JSON to `ratchet guard --format claude` and passes the deny decision through.
+The adapter no-ops outside a repo with `.ratchet/current`, so a user-level install never touches unrelated projects. Inside a contract it sends a normalized event to `ratchet hook` and translates the decision back to Claude Code's deny shape. `Task` is mapped to `delegate.before`, so the brief is checked before the child agent starts.
 
 ### Cursor
 
@@ -159,6 +231,11 @@ export default {
 The installer detects the OpenCode major version and writes the v2 file (`ratchet.js`) or the v1 file (`ratchet-v1.js`). A v1 plugin on a v2 runtime is skipped with a warning and no error, so the harness looks normal while the policy is off. Check for the plugin in the server log after any OpenCode upgrade.
 
 `ctx.directory` is undefined on 2.0. Use `ctx.location.directory`.
+
+The same handler sees a subagent call before the child session exists. The tool
+is `subagent`, `event.input.prompt` is the brief, and the adapter sends it as
+`delegate.before`. An MCP `delegate_task` carries its brief in `task`. A missing
+brief block is refused with the template, so the next call carries the walls.
 
 The 2.x hook can also rewrite a bash command by assigning `event.input.command`, because the runtime executes the tool with the input returned from `execute.before`. Do this only when the decision carries `sandbox.enforced`, and reinstall the adapter after upgrading: a pre-sandbox copy ignores the rewrite and the policy silently becomes advisory.
 
@@ -252,14 +329,16 @@ Sees:
 
 - the tool name and arguments,
 - the cwd and session id,
-- the agent id when the harness provides one.
+- the agent id when the harness provides one,
+- a delegate brief, where the harness sends `delegate.before` (OpenCode 2.x, T3 Code, Claude Code `Task`).
 
 Does not see:
 
 - the full system prompt,
 - the model's prose,
 - an MCP tool call the harness does not route through the hook,
-- a subagent call the harness does not route through the hook.
+- a subagent call the harness does not route through the hook,
+- a child agent's own tool calls when that child bypasses the hook.
 
 ## What the hook cannot stop
 
@@ -267,7 +346,7 @@ A hook is policy, not a boundary, unless the optional bash fence is enabled. Eve
 
 - disable or edit the plugin,
 - call an MCP tool that writes,
-- spawn a subagent whose calls bypass the hook ([opencode #5894](https://github.com/sst/opencode/issues/5894)),
+- spawn a subagent whose calls bypass the hook ([opencode #5894](https://github.com/sst/opencode/issues/5894)); the brief gate covers the handoff, not the child's own calls,
 - use `git commit --no-verify`,
 - edit `.ratchet/contract.json` if it has write access.
 
