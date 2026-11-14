@@ -128,6 +128,25 @@ test("delegate: an unclosed fence still parses the fields it contains", () => {
   assert.deepEqual(parsed.missing, []);
 });
 
+test("delegate: a four-backtick fence holds a three-backtick sample", () => {
+  const parsed = parseDelegateBrief(
+    [
+      "````delegate",
+      "goal: ship it",
+      "walls: the sample below stays inside walls",
+      "  ```",
+      "  sample: block",
+      "  ```",
+      "verify: npm test",
+      "open: none: mechanical",
+      "````",
+    ].join("\n"),
+  );
+  assert.deepEqual(parsed.missing, []);
+  assert.equal(parsed.closed, true);
+  assert.ok(parsed.lengths.walls > 0);
+});
+
 test("delegate: a complete brief is allowed and the decision keeps no prompt text", () => {
   const decision = delegateDecision(null, {
     input: { prompt: BRIEF, agent: "explore", description: "probe the guard" },
