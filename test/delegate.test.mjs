@@ -409,6 +409,22 @@ test("delegate hook: with no contract the denial goes to the unbound trail", (t)
   assert.equal(unbound[0].op, "delegate");
   assert.equal(unbound[0].decision, "deny");
 
+  const idle = ratchet(dir, ["report"]);
+  assert.equal(idle.status, 0, idle.stderr);
+  assert.match(idle.stdout, /run:\s+\(none\)/);
+  assert.match(idle.stdout, /unbound: 1 decision/);
+  assert.match(
+    idle.stdout,
+    /DENY\s+subagent\s+probe the guard\s+— brief missing: goal, walls, verify, open/,
+  );
+
+  const json = ratchet(dir, ["report", "--json"]);
+  assert.equal(json.status, 0, json.stderr);
+  const parsed = JSON.parse(json.stdout);
+  assert.equal(parsed.summary.id, null);
+  assert.equal(parsed.summary.deny, 1);
+  assert.equal(parsed.events[0].op, "delegate");
+
   start(dir);
   const report = ratchet(dir, ["report", "--session", "s-1"]);
   assert.equal(report.status, 0, report.stderr);

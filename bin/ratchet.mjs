@@ -2509,11 +2509,51 @@ function reportReason(entry) {
   return "";
 }
 
+/** Decisions with no contract. They are the only trail an idle repo has. */
+function printUnbound(unbound) {
+  out("");
+  out(`unbound: ${unbound.length} decision(s) outside a contract`);
+  for (const e of unbound.slice(-20)) {
+    const detail = e.delegate?.description || (e.paths ?? []).join(", ") || "-";
+    out(`${String(e.decision).toUpperCase().padEnd(5)} ${String(e.tool).padEnd(6)} ${detail}${reportReason(e)}`);
+  }
+}
+
 function commandReport(args) {
   const root = findRoot(process.cwd());
   // After done the pointer is released, so fall back to the newest run.
   const contract = contractForSession(root, flagValue(args, "session")) ?? latestRun(root);
-  if (!contract) fail("No run found. Start one with: ratchet task start --role coder --goal \"...\" --scope \"src/**\"");
+  // Decisions made while no contract was live have no run to attach to. They
+  // are the only trail an idle repo has, so report prints them without a run.
+  const unbound = readJsonl(path.join(stateDir(root), "events.jsonl"));
+  if (!contract) {
+    if (!unbound.length) {
+      fail('No run found. Start one with: ratchet task start --role coder --goal "..." --scope "src/**"');
+    }
+    if (args.has("json")) {
+      const empty = (predicate) => unbound.filter(predicate).length;
+      out(
+        JSON.stringify(
+          {
+            summary: {
+              id: null,
+              allow: empty((e) => e.decision === "allow"),
+              deny: empty((e) => e.decision === "deny"),
+              unresolved: empty((e) => e.unresolved),
+            },
+            checks: null,
+            events: unbound,
+          },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+    out("run:     (none)");
+    printUnbound(unbound);
+    return;
+  }
   const events = readJsonl(eventsPath(root, contract.id));
   const checks = readJson(checksPath(root, contract.id), null);
   const summary = {
@@ -2539,15 +2579,7 @@ function commandReport(args) {
   }
 
   // Decisions made while no contract was live have no run to attach to.
-  const unbound = readJsonl(path.join(stateDir(root), "events.jsonl"));
-  if (unbound.length) {
-    out("");
-    out(`unbound: ${unbound.length} decision(s) outside a contract`);
-    for (const e of unbound.slice(-20)) {
-      const detail = e.delegate?.description || (e.paths ?? []).join(", ") || "-";
-      out(`${String(e.decision).toUpperCase().padEnd(5)} ${String(e.tool).padEnd(6)} ${detail}${reportReason(e)}`);
-    }
-  }
+  if (unbound.length) printUnbound(unbound);
 
   const outside = taskScopeViolations(root, contract);
   if (outside.length) {

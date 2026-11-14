@@ -90,9 +90,11 @@ its fields align with the fence. A shorter fence inside the block is content, so
 open the block with more backticks than any fence you quote inside `walls`.
 
 `open: none: <why>` is allowed and recorded. It is the honest declaration for a
-mechanical task, and the guard does not guess intent from prose. A missing block,
-or a field that is empty or only a placeholder (`TBD`, `TODO`, `?`, `-`), is a
-denial. The reason shows the template, so recovery is one rewrite.
+mechanical task, and the guard does not guess intent from prose. Only the
+declaration is stored, as `open_none`; the text after `none:` is not, so the
+trail keeps its hash-only rule for prompt text. A missing block, or a field that
+is empty or only a placeholder (`TBD`, `TODO`, `?`, `-`), is a denial. The reason
+shows the template, so recovery is one rewrite.
 
 A follow-up to a running child carries the child's `sessionID`. That is a
 message, not a handoff: the child already has its brief, so the call is allowed
@@ -103,7 +105,8 @@ The decision is recorded like a tool decision, with `op: "delegate"` and a
 per-field lengths, and `open_none`. The brief text never reaches the trail.
 `ratchet report` prints the row next to tool rows, and `ratchet evidence` counts
 it under `guard.delegates`. With no live contract the row lands in
-`.ratchet/events.jsonl` and `ratchet report` shows it under `unbound`.
+`.ratchet/events.jsonl`, and `ratchet report` shows it under `unbound`, even
+when the repo has no run yet.
 
 A contract may waive the block once, on the record:
 
