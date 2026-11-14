@@ -141,6 +141,13 @@ function out(text = "") {
   process.stdout.write(text + "\n");
 }
 
+// `ratchet status | head` closes stdout early. That is a closed pipe, not a
+// command failure, and a stack trace buries the output that did print.
+process.stdout.on("error", (error) => {
+  if (error?.code === "EPIPE") process.exit(0);
+  throw error;
+});
+
 function fail(text, code = 1) {
   process.stderr.write(text + "\n");
   process.exit(code);
