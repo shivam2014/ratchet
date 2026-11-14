@@ -1416,20 +1416,31 @@ function commandDone(args) {
   // Evidence has to cover the tree, not just the check command. A non-git root
   // has no diff, so observation is the only audit; a contract that observed no
   // writes cannot certify work that happened outside it.
-  const observed = loadState(root, contract.id);
+  const state = loadState(root, contract.id);
   const gitKnown = changedPaths(root) !== null;
   const amended = amendedPaths(contract);
   const meaningful = changed.filter((p) => !isScratchPath(p));
-  // Every changed path needs an observed write or an amendment. A contract with
-  // one observed write used to certify a second, unobserved file as long as the
-  // zero-write check passed; the comparison is per path, not per run.
-  const unobserved = meaningful.filter((p) => !observed.files.has(p) && !amended.has(p));
+  // Every changed path needs a write the guard named, or an amendment. Bash
+  // paths count here because a command that names its files (`perl -pi`,
+  // `sed -i`, a redirect) is as observable as the write tool.
+  const unobserved = meaningful.filter((p) => !state.observed.has(p) && !amended.has(p));
+  const unresolved = [
+    ...new Set(
+      readJsonl(eventsPath(root, contract.id))
+        .filter((e) => e.unresolved && e.command)
+        .map((e) => String(e.command)),
+    ),
+  ].slice(-10);
+  const unresolvedBlock = unresolved.length
+    ? ["Scripts that can write without a resolved path:", ...unresolved.map((c) => `  ${c}`)]
+    : [];
   let unobservedReason = null;
   if (!contract.readOnly) {
-    if (!gitKnown && observed.writes === 0) {
+    if (!gitKnown && state.writes === 0) {
       fail(
         [
           `REFUSED: cannot audit ${root}: it is not a git repository and the guard observed 0 writes.`,
+          ...unresolvedBlock,
           "Start the contract before editing so the guard records the write events,",
           "or use --read-only for a contract that changes nothing.",
         ].join("\n"),
@@ -1438,11 +1449,12 @@ function commandDone(args) {
     if (gitKnown && unobserved.length) {
       unobservedReason = flagValue(args, "allow-unobserved");
       if (!unobservedReason) {
-        if (observed.writes === 0) {
+        if (state.writes === 0) {
           fail(
             [
               `REFUSED: git reports ${unobserved.length} changed path(s) but the guard observed 0 writes:`,
               ...unobserved.slice(0, 20).map((p) => `  ${p}`),
+              ...unresolvedBlock,
               "These edits happened outside this contract. Start a contract that owns them, revert them,",
               'or accept them on the record: ratchet done --allow-unobserved "why"',
             ].join("\n"),
@@ -1452,6 +1464,7 @@ function commandDone(args) {
           [
             `REFUSED: ${unobserved.length} changed path(s) were not observed by the guard:`,
             ...unobserved.slice(0, 20).map((p) => `  ${p}`),
+            ...unresolvedBlock,
             "These edits happened outside this contract. Start a contract that owns them, revert them,",
             'or accept them on the record: ratchet done --allow-unobserved "why"',
           ].join("\n"),
@@ -1471,6 +1484,7 @@ function commandDone(args) {
               at: new Date().toISOString(),
               reason: unobservedReason,
               paths: unobserved,
+              ...(unresolved.length ? { unresolved } : {}),
             },
           ],
         }
@@ -1535,10 +1549,14 @@ function commandDone(args) {
     if (changed.length > 10) out(`  ... ${changed.length - 10} more`);
     if (unobservedReason) {
       out(`allowed: ${unobserved.length} unobserved path(s): ${unobservedReason}`);
+      if (unresolved.length) {
+        out("unresolved writes:");
+        for (const command of unresolved) out(`  ${command}`);
+      }
     }
   } else {
-    out(`changed: ${observed.files.size} observed path(s), all in scope (no git)`);
-    for (const p of [...observed.files].slice(0, 10)) out(`  ${p}`);
+    out(`changed: ${state.files.size} observed path(s), all in scope (no git)`);
+    for (const p of [...state.files].slice(0, 10)) out(`  ${p}`);
   }
   const remaining = liveRuns(root);
   if (remaining.length) {
