@@ -316,7 +316,7 @@ test("opencode adapter: an idle user-scope .ratchet does not guard home research
 
 test(
   "opencode adapter: five concurrent hooks do not serialize",
-  { skip: skipped || posixOnly("needs /bin/sh and sleep 0.1") },
+  { skip: skipped || posixOnly("needs /bin/sh and sleep 0.2") },
   async (t) => {
     const dir = repo(t);
     assert.equal(ratchet(dir, ["init"]).status, 0);
@@ -324,7 +324,7 @@ test(
     const adapter = await harness(dir);
     const previous = process.env.RATCHET_BIN;
     const fake = path.join(path.dirname(previous), "slow-allow");
-    fs.writeFileSync(fake, '#!/bin/sh\ncat >/dev/null\nsleep 0.1\nprintf \'{"allow":true}\'\n');
+    fs.writeFileSync(fake, '#!/bin/sh\ncat >/dev/null\nsleep 0.2\nprintf \'{"allow":true}\'\n');
     fs.chmodSync(fake, 0o755);
     process.env.RATCHET_BIN = fake;
     try {
@@ -335,9 +335,9 @@ test(
         ),
       );
       const elapsed = Date.now() - started;
-      t.diagnostic(`5 concurrent 100ms guards: ${elapsed}ms`);
+      t.diagnostic(`5 concurrent 200ms guards: ${elapsed}ms`);
       for (const result of results) assert.equal(result, undefined);
-      assert.ok(elapsed < 450, `concurrent guards took ${elapsed}ms; serial would be at least 500ms`);
+      assert.ok(elapsed < 800, `concurrent guards took ${elapsed}ms; serial would be at least 1000ms`);
     } finally {
       process.env.RATCHET_BIN = previous;
       fs.rmSync(fake, { force: true });
@@ -347,7 +347,7 @@ test(
 
 test(
   "opencode adapter: concurrent denials all fail closed",
-  { skip: skipped || posixOnly("needs /bin/sh and sleep 0.1") },
+  { skip: skipped || posixOnly("needs /bin/sh and sleep 0.2") },
   async (t) => {
     const dir = repo(t);
     assert.equal(ratchet(dir, ["init"]).status, 0);
@@ -357,7 +357,7 @@ test(
     const fake = path.join(path.dirname(previous), "slow-deny");
     fs.writeFileSync(
       fake,
-      '#!/bin/sh\ncat >/dev/null\nsleep 0.1\nprintf \'{"allow":false,"reason":"denied by fake"}\'\nexit 2\n',
+      '#!/bin/sh\ncat >/dev/null\nsleep 0.2\nprintf \'{"allow":false,"reason":"denied by fake"}\'\nexit 2\n',
     );
     fs.chmodSync(fake, 0o755);
     process.env.RATCHET_BIN = fake;
@@ -374,7 +374,7 @@ test(
         assert.equal(result.status, "rejected");
         assert.match(result.reason.message, /denied by fake/);
       }
-      assert.ok(elapsed < 450, `concurrent denials took ${elapsed}ms; serial would be at least 500ms`);
+      assert.ok(elapsed < 800, `concurrent denials took ${elapsed}ms; serial would be at least 1000ms`);
     } finally {
       process.env.RATCHET_BIN = previous;
       fs.rmSync(fake, { force: true });
