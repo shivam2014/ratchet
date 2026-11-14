@@ -68,7 +68,10 @@ import {
   CLAUDE_HOOK_EVENTS,
   CODEX_HOOK_EVENTS,
   detectHarnesses,
+  detectedScopes,
   installHarness,
+  isCurrentAdapter,
+  scopePaths,
   uninstallHarness,
   loadManifest,
   saveManifest,
@@ -1905,6 +1908,20 @@ function commandDoctor(args) {
     const ok = paths.length > 0 && paths.every((p) => fs.lstatSync(p, { throwIfNoEntry: false }));
     add(`${LABEL[name] ?? name} adapter`, ok, `${record.scope}: ${paths.join(", ")}`);
   }
+  const copies = adapterCopies(root, manifest);
+  if (copies.length) {
+    const packageRoot = path.join(import.meta.dirname, "..");
+    const stale = copies.filter((copy) => !isCurrentAdapter(copy.path, packageRoot, copy.name));
+    add(
+      "adapter current",
+      stale.length === 0,
+      stale.length
+        ? stale
+            .map((copy) => `STALE ${copy.path}: run ratchet install --harness ${copy.name} --${copy.scope}`)
+            .join("; ")
+        : copies.map((copy) => copy.path).join(", "),
+    );
+  }
   const requested = args
     .all("harness")
     .flatMap((value) => String(value).split(","))
@@ -1927,6 +1944,42 @@ function installContext(root, args) {
     actions: [],
     warnings: [],
   };
+}
+
+/** Manifest scope entries, including the single-scope schema. */
+function scopesOf(record) {
+  if (record?.scopes && typeof record.scopes === "object") return record.scopes;
+  if (record?.scope && Array.isArray(record.paths)) {
+    return { [record.scope]: { paths: record.paths, at: record.at ?? null } };
+  }
+  return {};
+}
+
+/**
+ * Every installed adapter copy, from the manifest and from disk. Skills and
+ * settings files are excluded: only byte-copied adapters can be compared to the
+ * bundled file.
+ */
+function adapterCopies(root, manifest) {
+  const byPath = new Map();
+  const add = (name, scope, file) => {
+    if (!file || !fs.existsSync(file)) return;
+    const key = name === "t3" ? "opencode" : name;
+    if (key !== "opencode" && key !== "pi") return;
+    const base = path.basename(file);
+    if (key === "opencode" && base !== "ratchet.js") return;
+    if (key === "pi" && base !== "ratchet.ts") return;
+    if (!byPath.has(file)) byPath.set(file, { name: key, scope, path: file });
+  };
+  for (const [name, record] of Object.entries(manifest.installed ?? {})) {
+    for (const [scope, value] of Object.entries(scopesOf(record))) {
+      for (const file of value.paths ?? []) add(name, scope, file);
+    }
+  }
+  for (const [name, list] of detectAdapters(root)) {
+    for (const item of list) add(name, item.scope, item.path);
+  }
+  return [...byPath.values()];
 }
 
 function installGitHook(root, ctx) {
@@ -1996,27 +2049,69 @@ async function commandInstall(args) {
 
   const ctx = installContext(root, args);
   const manifest = loadManifest(root);
+  const explicit = args.has("user") || args.has("global") || args.has("project");
+  const summary = [];
+  let anyProject = false;
+  let anyUser = false;
 
   for (const name of names) {
     if (!ORDER.includes(name)) fail(`unknown harness: ${name}`);
-    const paths = installHarness(name, ctx);
-    manifest.installed[name] = { scope: ctx.scope, paths, at: new Date().toISOString() };
+    // No scope flag means "converge what is already there". A harness with a
+    // user copy and a project copy must not be left half-updated: the host
+    // loads both, so whichever file is older shadows the fix.
+    const detected = explicit ? [] : detectedScopes(name, root, ctx.home);
+    const scopes = explicit ? [ctx.scope] : detected.length ? detected : ["project"];
+    const byScope = { ...scopesOf(manifest.installed[name]) };
+    const local = { ...ctx, actions: [], warnings: [] };
+    for (const scope of scopes) {
+      const scoped = { ...local, scope, actions: [], warnings: [] };
+      const paths = installHarness(name, scoped);
+      byScope[scope] = { paths, at: new Date().toISOString() };
+      local.actions.push(...scoped.actions);
+      local.warnings.push(...scoped.warnings);
+      if (scope === "project") anyProject = true;
+      if (scope === "user") anyUser = true;
+    }
+    const allPaths = [...new Set(Object.values(byScope).flatMap((entry) => entry.paths ?? []))];
+    manifest.installed[name] = {
+      scope: Object.keys(byScope).sort().join(","),
+      scopes: byScope,
+      paths: allPaths,
+      at: new Date().toISOString(),
+    };
+    summary.push(`${name} (${scopes.join(",")})`);
+    ctx.actions.push(...local.actions);
+    ctx.warnings.push(...local.warnings);
   }
 
-  if (ctx.scope === "project") installGitHook(root, ctx);
-  if (ctx.scope === "user") linkCli(ctx);
-  if (ctx.scope === "project" && !which("ratchet")) {
+  if (anyProject) installGitHook(root, ctx);
+  if (anyUser) linkCli(ctx);
+  if (anyProject && !which("ratchet")) {
     ctx.warnings.push("ratchet is not on PATH; run `ratchet install --harness <name> --user` to link ~/.local/bin/ratchet, or set RATCHET_BIN");
   }
-  if (ctx.scope === "project") {
+  if (anyProject) {
     const sync = syncAgents(root, { check: ctx.dryRun });
     ctx.actions.push(`${sync.changed ? "update" : "unchanged"} ${sync.file}`);
   }
+
+  // A narrow user install leaves the project copy that OpenCode also loads. Do
+  // not call the machine current when the older copy is still what shadows it.
+  if (args.has("user") || args.has("global")) {
+    if (names.some((name) => name === "opencode" || name === "t3")) {
+      const project = scopePaths("opencode", root, ctx.home).project;
+      if (project && fs.existsSync(project) && !isCurrentAdapter(project, ctx.repoRoot, "opencode")) {
+        ctx.warnings.push(
+          `stale project plugin: ${project}; update it: ratchet install --harness opencode --project --yes`,
+        );
+      }
+    }
+  }
+
   if (!ctx.dryRun) saveManifest(root, manifest);
 
   for (const action of ctx.actions) out(action);
   for (const warning of ctx.warnings) out(`WARN  ${warning}`);
-  out(ctx.dryRun ? "dry run: nothing written" : `installed: ${names.join(", ")} (${ctx.scope})`);
+  out(ctx.dryRun ? "dry run: nothing written" : `installed: ${summary.join(", ")}`);
 }
 
 function commandUninstall(args) {
@@ -2186,6 +2281,13 @@ function commandStatus(args) {
       if (listed.has(item.path)) continue;
       out(`  ${name.padEnd(9)} ${item.scope.padEnd(8)} ${item.path}  (detected)`);
     }
+  }
+  // A host can load more than one copy. Report a copy that is not the bundled
+  // adapter: it shadows the fix no matter which file the manifest calls current.
+  const packageRoot = path.join(import.meta.dirname, "..");
+  for (const copy of adapterCopies(root, manifest)) {
+    if (isCurrentAdapter(copy.path, packageRoot, copy.name)) continue;
+    out(`STALE  ${copy.path}: run ratchet install --harness ${copy.name} --${copy.scope}`);
   }
 }
 

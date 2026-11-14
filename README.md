@@ -301,7 +301,7 @@ ratchet status
 | Codex | `.codex/hooks.json` PreToolUse hook, `.agents/skills/ratchet-mode` | strong for `Bash`, `apply_patch`, and MCP; hosted tools are not covered; requires hook trust |
 | Cursor | not auto-installed yet; same `PreToolUse` shape as Claude | strong, verify current hook config |
 
-Global paths are `~/.pi/agent/extensions`, `~/.claude/settings.json`, `~/.config/opencode/plugins`, `~/.codex/hooks.json`, and `~/.agents/skills`. `ratchet status` reports adapters found on disk even when this repo has no install manifest, and labels them `(detected)`.
+Global paths are `~/.pi/agent/extensions`, `~/.claude/settings.json`, `~/.config/opencode/plugins`, `~/.codex/hooks.json`, and `~/.agents/skills`. `ratchet status` reports adapters found on disk even when this repo has no install manifest, and labels them `(detected)`. It hashes each OpenCode and pi adapter copy against the bundled file and prints `STALE <path>: run ratchet install --harness <name> --<scope>`; `ratchet doctor` reports the same check.
 
 For Bash calls the adapter resolves the repo from the command's `cd` target first, then the tool's `workdir`, then absolute paths. A `cd ~/repo && git commit` is guarded by `~/repo` even when the tool's workdir is `$HOME`; setting the workdir to the repo is still the clearer habit. A write resolves the repo from its target and stops at that repo's boundary, so one checkout's contract never governs another's files.
 
@@ -319,7 +319,7 @@ ratchet task start --role deploy --goal "ship main" --verify "gh run watch"
 
 A code contract may also push once `ratchet check` passed and every changed path is in scope; the deny reason names whichever of the two is missing.
 
-`--project` is the default. Use `--user` for global installs. Omit `--harness` in a terminal and Ratchet prompts with the harnesses it detected. `--dry-run` prints the plan without writing. `ratchet uninstall --harness ...` reverses only what the manifest says it installed.
+`ratchet install` with no scope flag updates every location that already carries that harness's ratchet files: a user copy and a project copy converge in one command. `--user` and `--project` remain narrow filters; a user-only install warns when an older project copy still exists. OpenCode loads both copies, so a half-updated pair leaves the old root resolution shadowing the new one. `--dry-run` prints the plan without writing. Omit `--harness` in a terminal and Ratchet prompts with the harnesses it detected. `ratchet uninstall --harness ...` reverses only what the manifest says it installed.
 
 ## Commands
 
