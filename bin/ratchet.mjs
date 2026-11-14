@@ -57,6 +57,7 @@ import { buildDigest } from "../lib/digest.mjs";
 import { ciStatus, commitForRun } from "../lib/ci.mjs";
 import { architectureCheck } from "../lib/architecture.mjs";
 import { APPROVABLE_RULES } from "../lib/classify.mjs";
+import { DELEGATE_RULE } from "../lib/delegate.mjs";
 import { detectSandbox, quote as shellQuote, runSandboxed } from "../lib/sandbox.mjs";
 import { routePrompt } from "../lib/route.mjs";
 import { rootForEvent, repoBoundary } from "../lib/roots.mjs";
@@ -1237,7 +1238,9 @@ function commandHook(args) {
       created: routed.created,
     };
     appendEvent(root, event, decision);
-  } else if (event.type === "tool.before") {
+  } else if (event.type === "tool.before" || event.type === "delegate.before") {
+    // One policy entry, one recorder: a delegate row sits next to tool rows in
+    // the run's events.jsonl and reaches report and evidence the same way.
     decision = guardFor(root, event);
     record(root, event, decision);
   } else if (event.type === "tool.after") {
@@ -1693,8 +1696,9 @@ function commandApprove(args) {
   assertLeadOwner(contract, sessionId, "approve");
   const rule = String(args.one("rule", "")).trim();
   const reason = String(args.one("reason", "")).trim();
-  if (!rule) fail(`approve needs --rule <${[...APPROVABLE_RULES].join("|")}>`);
-  if (!APPROVABLE_RULES.has(rule)) fail(`rule ${rule} cannot be approved. Approvable: ${[...APPROVABLE_RULES].join(", ")}`);
+  const approvable = [...APPROVABLE_RULES, DELEGATE_RULE];
+  if (!rule) fail(`approve needs --rule <${approvable.join("|")}>`);
+  if (!approvable.includes(rule)) fail(`rule ${rule} cannot be approved. Approvable: ${approvable.join(", ")}`);
   if (!reason) fail('approve needs --reason "..." so the audit trail records who approved it');
   const approvals = contract.approvals ?? [];
   if (approvals.some((entry) => entry.rule === rule)) fail(`rule ${rule} is already approved for ${contract.id}`);
@@ -2513,9 +2517,10 @@ function commandReport(args) {
   out(`checks:  ${checks ? `${checks.ok ? "pass" : "fail"} (${checks.ranAt})` : "not run"}`);
   out("");
   for (const e of events) {
-    const paths = (e.paths ?? []).join(", ") || "-";
+    // A delegate row names the task it tried to hand off, not a path.
+    const detail = e.delegate?.description || (e.paths ?? []).join(", ") || "-";
     const reason = e.reason ? `  — ${e.reason}` : "";
-    out(`${e.decision.toUpperCase().padEnd(5)} ${String(e.tool).padEnd(6)} ${paths}${reason}`);
+    out(`${e.decision.toUpperCase().padEnd(5)} ${String(e.tool).padEnd(6)} ${detail}${reason}`);
   }
 
   // Decisions made while no contract was live have no run to attach to.
@@ -2524,9 +2529,9 @@ function commandReport(args) {
     out("");
     out(`unbound: ${unbound.length} decision(s) outside a contract`);
     for (const e of unbound.slice(-20)) {
-      const paths = (e.paths ?? []).join(", ") || "-";
+      const detail = e.delegate?.description || (e.paths ?? []).join(", ") || "-";
       const reason = e.reason ? `  — ${e.reason}` : "";
-      out(`${String(e.decision).toUpperCase().padEnd(5)} ${String(e.tool).padEnd(6)} ${paths}${reason}`);
+      out(`${String(e.decision).toUpperCase().padEnd(5)} ${String(e.tool).padEnd(6)} ${detail}${reason}`);
     }
   }
 
