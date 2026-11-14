@@ -208,12 +208,77 @@ test("delegate: no brief text at all is refused", () => {
 
 test("delegate: a follow-up to a running child is a resume, not a handoff", () => {
   const decision = delegateDecision(null, {
+    tool: "subagent",
     input: { prompt: "also check lib/b.js", sessionID: "ses_child", description: "second round" },
   });
   assert.equal(decision.allow, true);
   assert.equal(decision.delegate.resume, true);
   assert.equal(decision.delegate.child_session_id, "ses_child");
   assert.match(decision.reason, /resume/);
+});
+
+test("delegate: two different brief fields are ambiguous and refused", () => {
+  const decision = delegateDecision(null, {
+    tool: "delegate_task",
+    input: {
+      prompt: BRIEF,
+      task: "MUST FIX\nlib/a.js:12 rename it\nlib/b.js:9 delete it",
+    },
+  });
+  assert.equal(decision.allow, false);
+  assert.match(decision.reason, /two different briefs \(task, prompt\)/);
+  assert.deepEqual(decision.delegate.conflict, ["task", "prompt"]);
+});
+
+test("delegate: delegate_task reads its brief from task, not prompt", () => {
+  const decision = delegateDecision(null, {
+    tool: "delegate_task",
+    input: { task: BRIEF },
+  });
+  assert.equal(decision.allow, true);
+  assert.equal(decision.delegate.brief_field, "task");
+
+  const swapped = delegateDecision(null, {
+    tool: "delegate_task",
+    input: { prompt: BRIEF },
+  });
+  assert.equal(swapped.allow, true, "prompt is the fallback when task is absent");
+  assert.equal(swapped.delegate.brief_field, "prompt");
+});
+
+test("delegate: identical text in two brief fields is not a conflict", () => {
+  const decision = delegateDecision(null, {
+    tool: "delegate_task",
+    input: { prompt: BRIEF, task: BRIEF },
+  });
+  assert.equal(decision.allow, true);
+  assert.equal(decision.delegate.brief_field, "task");
+});
+
+test("delegate: delegate_task cannot resume with an excess sessionID", () => {
+  const decision = delegateDecision(null, {
+    tool: "delegate_task",
+    input: { task: "MUST FIX\nlib/a.js:12 rename it", sessionID: "ses_fabricated" },
+  });
+  assert.equal(decision.allow, false);
+  assert.equal(decision.delegate.resume, undefined);
+  assert.deepEqual(decision.delegate.missing, [...DELEGATE_FIELDS]);
+});
+
+test("delegate: only subagent treats a session id as a resume", () => {
+  const resumed = delegateDecision(null, {
+    tool: "subagent",
+    input: { prompt: "also check lib/b.js", sessionID: "ses_child" },
+  });
+  assert.equal(resumed.allow, true);
+  assert.equal(resumed.delegate.resume, true);
+
+  const task = delegateDecision(null, {
+    tool: "task",
+    input: { prompt: "also check lib/b.js", sessionID: "ses_child" },
+  });
+  assert.equal(task.allow, false, "Claude Task has no resume");
+  assert.equal(task.delegate.resume, undefined);
 });
 
 test("delegate: a recorded approval waives the block on the record", () => {

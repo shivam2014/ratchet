@@ -70,8 +70,11 @@ A delegate call is not a tool kind: it is its own event. OpenCode 2.x sends it
 for `subagent` and for an MCP `delegate_task`; Claude Code sends it for `Task`.
 The event is `delegate.before`, and it carries the same `input` as the call.
 
-The guard reads the brief from `prompt`, `task`, `instructions`, or `brief`, then
-requires one fenced block:
+The guard reads the brief from the field the tool declares: `prompt` for
+OpenCode's `subagent` and Claude's `Task`, `task` for T3's `delegate_task`. The
+other names are fallbacks. A call that carries two different briefs is refused,
+because the harness could start the child from either one. Then the brief needs
+one fenced block:
 
 ````markdown
 ```delegate
@@ -223,9 +226,9 @@ The installer detects the OpenCode major version and writes the v2 file (`ratche
 `ctx.directory` is undefined on 2.0. Use `ctx.location.directory`.
 
 The same handler sees a subagent call before the child session exists. The tool
-is `subagent` (or an MCP `delegate_task`), `event.input.prompt` is the brief, and
-the adapter sends it as `delegate.before`. A missing brief block is refused with
-the template, so the next call carries the walls.
+is `subagent`, `event.input.prompt` is the brief, and the adapter sends it as
+`delegate.before`. An MCP `delegate_task` carries its brief in `task`. A missing
+brief block is refused with the template, so the next call carries the walls.
 
 The 2.x hook can also rewrite a bash command by assigning `event.input.command`, because the runtime executes the tool with the input returned from `execute.before`. Do this only when the decision carries `sandbox.enforced`, and reinstall the adapter after upgrading: a pre-sandbox copy ignores the rewrite and the policy silently becomes advisory.
 

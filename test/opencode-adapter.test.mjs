@@ -443,3 +443,29 @@ test("opencode adapter: a delegate with no repo in its session directory stays u
     undefined,
   );
 });
+
+test("opencode adapter: delegate_task reads its task brief and cannot fake a resume", { skip: skipped }, async (t) => {
+  const dir = repo(t);
+  assert.equal(ratchet(dir, ["init"]).status, 0);
+  start(dir);
+  const adapter = await harness(dir);
+  const prompt = [
+    "```delegate",
+    "goal: review the adapter",
+    "walls: do not change tool.before",
+    "verify: npm test",
+    "open: does T3 use task or prompt?",
+    "```",
+  ].join("\n");
+  const patch = "MUST FIX\nlib/a.js:12 rename it\nlib/b.js:9 delete it";
+
+  await assert.rejects(
+    () => adapter.before({ tool: "delegate_task", input: { prompt, task: patch } }),
+    /two different briefs/,
+  );
+  await assert.rejects(
+    () => adapter.before({ tool: "delegate_task", input: { task: patch, sessionID: "ses_fabricated" } }),
+    /Delegate refused/,
+  );
+  assert.equal(await adapter.before({ tool: "delegate_task", input: { task: prompt } }), undefined);
+});
