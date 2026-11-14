@@ -22,7 +22,7 @@
  * MCP tools and subagent calls may bypass this hook in some OpenCode versions,
  * so CI and git remain the authority.
  */
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -213,24 +213,48 @@ function rootFor(tool, args, base) {
   return null;
 }
 
+/**
+ * Run one guard event. Async, because the host awaits `execute.before`: a
+ * spawnSync here serializes every session in one OpenCode instance, so five
+ * delegates queue behind each other on one event loop. The protocol is
+ * unchanged; only the wait is.
+ */
 function runHook(payload, cwd) {
   const bin = resolveBin();
-  const result = spawnSync(bin, ["hook"], {
-    input: JSON.stringify(payload),
-    encoding: "utf8",
-    cwd,
-    // A .cmd shim cannot be spawned directly on Windows. Node builds the
-    // cmd.exe /d /s /c line and quotes the path correctly.
-    shell: process.platform === "win32",
+  return new Promise((resolve) => {
+    const child = spawn(bin, ["hook"], {
+      cwd,
+      // A .cmd shim cannot be spawned directly on Windows. Node builds the
+      // cmd.exe /d /s /c line and quotes the path correctly.
+      shell: process.platform === "win32",
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk;
+    });
+    child.on("error", (error) => {
+      resolve({ error: `cannot run "${bin}": ${error.message}`, decision: null, status: null, stderr: "" });
+    });
+    child.on("close", (status) => {
+      let decision = null;
+      try {
+        decision = JSON.parse(stdout || "{}");
+      } catch {
+        decision = null;
+      }
+      resolve({ error: null, decision, status, stderr: stderr.trim() });
+    });
+    // A hard denial exits before reading stdin; a closed pipe is not an error.
+    child.stdin.on("error", () => {});
+    child.stdin.end(JSON.stringify(payload));
   });
-  if (result.error) return { error: `cannot run "${bin}": ${result.error.message}`, decision: null, status: null, stderr: "" };
-  let decision = null;
-  try {
-    decision = JSON.parse(result.stdout || "{}");
-  } catch {
-    decision = null;
-  }
-  return { error: null, decision, status: result.status, stderr: (result.stderr || "").trim() };
 }
 
 function payloadFor(type, tool, event, args, root) {
@@ -259,7 +283,7 @@ export default {
 
     const baseFor = (event, args) => event.cwd ?? args.workdir ?? fallback;
 
-    await ctx.tool.hook("execute.before", (event) => {
+    await ctx.tool.hook("execute.before", async (event) => {
       const tool = toolKind(event?.tool);
       if (tool === "read" || tool === "other") return;
 
@@ -278,7 +302,7 @@ export default {
         /(?:^|[\s;&|()])ratchet\s+(?:task\s+start|init)\b/.test(String(args.command ?? ""))
       ) return;
 
-      const result = runHook(payloadFor("tool.before", tool, event, args, root), root);
+      const result = await runHook(payloadFor("tool.before", tool, event, args, root), root);
       if (result.error) throw new Error(`[ratchet] ${result.error}`);
       // Fail closed. Only an exit-0 response that explicitly allows the call
       // opens the door; a crash (exit 1), a deny (exit 2), or unparseable
@@ -300,7 +324,7 @@ export default {
     });
 
     try {
-      await ctx.tool.hook("execute.after", (event) => {
+      await ctx.tool.hook("execute.after", async (event) => {
         const tool = toolKind(event?.tool);
         if (tool === "read" || tool === "other") return;
 
@@ -308,7 +332,7 @@ export default {
         const root = rootFor(tool, args, baseFor(event, args));
         if (!root) return;
 
-        const result = runHook(payloadFor("tool.after", tool, event, args, root), root);
+        const result = await runHook(payloadFor("tool.after", tool, event, args, root), root);
         if (result.error) return;
         if (typeof result.decision?.context === "string" && result.decision.context.trim()) {
           throw new Error(result.decision.context);
