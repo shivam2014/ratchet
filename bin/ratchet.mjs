@@ -60,7 +60,7 @@ import { APPROVABLE_RULES } from "../lib/classify.mjs";
 import { DELEGATE_RULE } from "../lib/delegate.mjs";
 import { detectSandbox, quote as shellQuote, runSandboxed } from "../lib/sandbox.mjs";
 import { routePrompt } from "../lib/route.mjs";
-import { rootForEvent, repoBoundary } from "../lib/roots.mjs";
+import { rootForEvent, repoBoundary, isUserRoot } from "../lib/roots.mjs";
 import { matchesAny } from "../lib/glob.mjs";
 import { auditRules } from "../lib/rules.mjs";
 import { syncAgents } from "../lib/agents-md.mjs";
@@ -751,6 +751,7 @@ function commandTask(args) {
   const userMode = args.has("user");
   const root = userMode ? os.homedir() : findRoot(process.cwd());
   refuseUserFromRepo(root, userMode);
+  const userRoot = isUserRoot(root);
   const config = userMode ? ensureUserState(root) : requireConfig(root);
   const sessionId = flagValue(args, "session");
 
@@ -766,6 +767,7 @@ function commandTask(args) {
     out(`scope:   ${contract.scope.join(", ") || "(none)"}${rescopes(contract)}`);
     if (contract.requireBrief) out(`brief:   ${BRIEF_FILE} (${shortHash(contract.requirementsHash)})`);
     out(`budgets: ${state.files.size}/${contract.budgets.maxFiles} files, ${state.writes}/${contract.budgets.maxWrites} writes${escalations(contract)}`);
+    out(`last:    ${lastWriteLine(root, contract.id)}`);
     out(`checks:  ${checks ? (checks.ok ? "pass" : "fail") + " (" + checks.ranAt + ")" : "not run"}`);
     return;
   }
@@ -823,12 +825,14 @@ function commandTask(args) {
           leadSession(contract) !== sessionId,
       )
     : [];
-  const blockers = live.filter(
-    (contract) =>
-      !owned.includes(contract) &&
-      !workerFor.includes(contract) &&
-      (sessionId ? !isSessionBound(contract) : true),
-  );
+  const blockers = live.filter((contract) => {
+    if (owned.includes(contract) || workerFor.includes(contract)) return false;
+    // A user root is shared: the human CLI's manual contract, or another
+    // session's contract, does not block this session's own boundary. A second
+    // manual contract still cannot shadow the first.
+    if (userRoot) return sessionId ? false : !isSessionBound(contract);
+    return sessionId ? !isSessionBound(contract) : true;
+  });
 
   if (workerFor.length) {
     const first = workerFor[0];
@@ -847,7 +851,7 @@ function commandTask(args) {
     fail(
       (sessionId
         ? [
-            `a manual contract is still live: ${first.id}`,
+            `a manual contract is still live: ${first.id} (${lastWriteLine(root, first.id)})`,
             "a session cannot replace the human CLI's contract",
             "finish it with: ratchet done",
             'or close it with: ratchet abandon --reason "..."',
@@ -939,10 +943,10 @@ function commandTask(args) {
     ? []
     : (args.all("scope").length ? splitGlobs(args.all("scope")) : config.defaults?.scope ?? [])
         .map((value) => normaliseScope(root, value));
-  if (userMode && !readOnly && scope.includes("**")) {
+  if ((userMode || userRoot) && !readOnly && scope.includes("**")) {
     fail(
-      '--user refuses --scope "**": it would cover every path under the home directory. ' +
-        'List the user paths instead, for example --scope "~/bin/**" --scope "~/.agents/**".',
+      `${userMode ? "--user" : "a user root"} refuses --scope "**": it would cover every path under the home directory. ` +
+        'List the task paths instead, for example --scope "Documents/Resume/**".',
     );
   }
   for (const value of args.all("scope")) {
@@ -986,6 +990,7 @@ function commandTask(args) {
     goal,
     role,
     readOnly,
+    userRoot: userMode || userRoot,
     requireClean,
     requireBrief,
     requirementsHash,
@@ -998,7 +1003,13 @@ function commandTask(args) {
     checkSurface: lockCheckSurface(root, verify),
   });
   if (sessionId) contract.session_id = sessionId;
-  saveContract(root, contract);
+  // A session contract at a user root must not take the CLI fallback from a
+  // live manual contract. The manual stays current; the session resolves its
+  // own run by id.
+  const manualLive = live.some(
+    (run) => !isSessionBound(run) && !runFinished(root, run.id) && run.id !== contract.id,
+  );
+  saveContract(root, contract, { pointer: !(userRoot && sessionId && manualLive) });
   out(`run:     ${contract.id}`);
   if (sessionId) out(`session: ${sessionId}`);
   out(`root:    ${contract.root}`);
@@ -1013,18 +1024,26 @@ function commandTask(args) {
   const nowLive = liveRuns(root);
   if (nowLive.length > 1) {
     out("");
-    out(`note:    ${nowLive.length} live contracts now share this checkout; the git index and working tree are still shared.`);
-    for (const run of nowLive) {
-      out(`         ${run.id}  lead: ${leadSession(run) || "manual"}`);
-    }
-    if (sessionId) {
-      const other = nowLive.find((run) => run.id !== contract.id);
-      if (other) {
-        out(`         if this session is a delegate of that lead, bind instead of starting:`);
-        out(`         ratchet task bind --session ${sessionId} --run ${other.id}`);
+    if (userRoot) {
+      out(`note:    ${nowLive.length} live contracts in this user root; each session resolves its own.`);
+      for (const run of nowLive) {
+        out(`         ${run.id}  ${describeSession(run)}  ${run.goal}`);
       }
+      out("         the manual contract stays the CLI fallback; a session uses --session.");
+    } else {
+      out(`note:    ${nowLive.length} live contracts now share this checkout; the git index and working tree are still shared.`);
+      for (const run of nowLive) {
+        out(`         ${run.id}  lead: ${leadSession(run) || "manual"}`);
+      }
+      if (sessionId) {
+        const other = nowLive.find((run) => run.id !== contract.id);
+        if (other) {
+          out(`         if this session is a delegate of that lead, bind instead of starting:`);
+          out(`         ratchet task bind --session ${sessionId} --run ${other.id}`);
+        }
+      }
+      out("         use one worktree per lead when file overlap is possible.");
     }
-    out("         use one worktree per lead when file overlap is possible.");
   }
 }
 
@@ -2326,8 +2345,23 @@ function formatAge(iso) {
   return `${Math.floor(hours / 24)}d ${hours % 24}h ago`;
 }
 
+function lastWriteAt(root, id) {
+  if (!id) return null;
+  const events = readJsonl(eventsPath(root, id));
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    if (events[i].op === "write") return events[i].ts ?? null;
+  }
+  return null;
+}
+
+function lastWriteLine(root, id) {
+  const last = lastWriteAt(root, id);
+  return last ? `${last}  (${formatAge(last)})` : "no writes yet";
+}
+
 function commandStatus(args) {
   const root = findRoot(process.cwd());
+  const userRoot = isUserRoot(root);
   const sessionId = flagValue(args, "session");
   const contract = contractForSession(root, sessionId);
   const live = liveRuns(root);
@@ -2345,17 +2379,24 @@ function commandStatus(args) {
     out(`started: ${contract.createdAt}  (${formatAge(contract.createdAt)})`);
     out(`root:    ${contract.root ?? root}`);
     out(`session: ${describeSession(contract)}`);
+    out(`last:    ${lastWriteLine(root, contract.id)}`);
   }
-  // The one-contract rule was repo-scoped. Multi-session mode is a bridge,
-  // not a merge: git still has one index and one working tree per checkout.
+  // A user root is shared; a checkout has one index and one working tree.
   if (live.length > 1 || (live.length === 1 && live[0].id !== contract?.id)) {
-    out(`live: ${live.length} contract(s) in this checkout`);
+    out(`live: ${live.length} contract(s) in this ${userRoot ? "user root" : "checkout"}`);
     for (const run of live) {
-      out(`  ${run.id}  session: ${describeSession(run)}  ${run.goal}  (${formatAge(run.createdAt)})`);
+      out(
+        `  ${run.id}  session: ${describeSession(run)}  ${run.goal}  ` +
+          `(${formatAge(run.createdAt)}, last write: ${lastWriteAt(root, run.id) ?? "none"})`,
+      );
     }
   }
   if (live.length > 1) {
-    out("WARN  more than one live contract shares this checkout. The git index and working tree are shared, so file conflicts are still possible. Use one worktree per lead.");
+    if (userRoot) {
+      out("note: user root; contracts fence their own scope. The manual contract stays the CLI fallback.");
+    } else {
+      out("WARN  more than one live contract shares this checkout. The git index and working tree are shared, so file conflicts are still possible. Use one worktree per lead.");
+    }
   }
   const liveIds = new Set(live.map((run) => run.id));
   const stranded = allRuns(root).filter((run) => !runFinished(root, run.id) && !liveIds.has(run.id));

@@ -129,6 +129,8 @@ ratchet done
 
 `--user` roots the contract at `$HOME`, creates `$HOME/.ratchet` on first use, and refuses `--scope "**"`; list the user paths instead. A nested repo's `.ratchet` still wins for paths inside that repo. This is the one sanctioned use of `$HOME` state: a narrow, explicit user contract, not a broad home contract.
 
+A user root is shared, not a checkout. A contract scoped to `~/bin/**` does not deny `~/Documents/**`: paths outside its scope are allowed unbound, not charged to that contract. A session can start its own contract at `$HOME` while a manual contract is live; the manual stays the CLI fallback, and `status` shows each holder and its last write. Scope, gates and budget apply in scope; guard state and read-only still apply everywhere.
+
 Editor `write`/`edit` calls inside a repo are guarded exactly like Bash. A write outside every ratchet repo is guarded when the session repo has a live contract, and left alone when it does not. Use `--user` when the task really is a user-level install; otherwise the refusal names the manual command.
 
 ### Research sessions
@@ -246,7 +248,7 @@ ratchet approve --rule guard-install --reason "ship the adapter fix"
 
 Approvable rules are `force-push`, `hard-reset`, `git-clean`, and `guard-install`. A forced push includes `--force-with-lease`, `--force-if-includes`, and a `+refspec`: they rewrite history the same way. The approval is stored in `contract.json`, reported by `done`, and written to `result.json`. Privilege escalation, `--no-verify`, disabling or uninstalling the guard, and scope denials are not approvable.
 
-`--scope` takes one glob per flag; repeat it or use a comma-separated list (`--scope "src/**,tests/**"`). The default write budget is 120; pass `--max-writes` for a larger task.
+`--scope` takes one glob per flag; repeat it or use a comma-separated list (`--scope "src/**,tests/**"`). The default write budget is 120; pass `--max-writes` for a larger task. A top-level `tmp/` or `scratch/` is a probe; a task directory with that name deeper in the tree (`.t3/scratch/...`) counts as task files.
 
 The global view is two commands: `ratchet evidence` for one run (contract, checks, changed paths, exceptions) and `ratchet digest` for the last 30 (done/open, checks, guard wiring, scope, rules). `digest --thread <session-or-alias>` narrows the whole report to one thread's contracts. Digest v2 separates the worker-fix queue (`attention`) from `decisions` — amendments, approvals, out-of-scope runs, failing checks, and CI failures — and `exceptions`, the same items with run ids and a short reason. Every decision names the next command. `digest --root <path>` is repeatable and prints one rollup per project, even when that project has no runs yet; there is no global registry. `digest` exits 1 when a worker fix or a human decision is outstanding. Blind runs that started before the adapter was first wired are reported as history, not as a current failure.
 

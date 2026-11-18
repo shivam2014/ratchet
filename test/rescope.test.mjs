@@ -42,6 +42,7 @@ function guardWrite(cwd, p) {
 function start(dir, extra = []) {
   return ratchet(dir, [
     "task", "start",
+    "--session", "rescope-session",
     "--role", "coder",
     "--goal", "scope",
     "--scope", "bin/**",

@@ -45,7 +45,7 @@ function hook(home, writePath) {
   return hookAt(home, writePath);
 }
 
-test("user scope: task start --user creates a home contract with a narrow scope", (t) => {
+test("user scope: a home contract fences its own scope, not the whole home", (t) => {
   const home = userHome(t);
   const started = ratchet(home, [
     "task", "start", "--user",
@@ -60,14 +60,21 @@ test("user scope: task start --user creates a home contract with a narrow scope"
   const id = fs.readFileSync(path.join(home, ".ratchet", "current"), "utf8").trim();
   const contract = JSON.parse(fs.readFileSync(path.join(home, ".ratchet", "runs", id, "contract.json"), "utf8"));
   assert.deepEqual(contract.scope, ["bin/**"]);
+  assert.equal(contract.userRoot, true);
 
   const inside = hook(home, path.join(home, "bin", "atlas-mmd"));
   assert.equal(inside.status, 0, inside.stderr);
-  assert.equal(JSON.parse(inside.stdout).allow, true);
+  const insideDecision = JSON.parse(inside.stdout);
+  assert.equal(insideDecision.allow, true);
+  assert.equal(insideDecision.runId, id);
 
+  // Outside the task's fence is another task's business, not a denial.
   const outside = hook(home, path.join(home, "elsewhere.txt"));
-  assert.equal(outside.status, 2);
-  assert.match(outside.stderr, /outside scope/);
+  assert.equal(outside.status, 0, outside.stderr);
+  const outsideDecision = JSON.parse(outside.stdout);
+  assert.equal(outsideDecision.allow, true);
+  assert.equal(outsideDecision.runId, null);
+  assert.match(outsideDecision.reason, /outside this user contract's scope/);
 });
 
 test("user scope: a non-user contract cannot write outside its repo", (t) => {

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createContract, saveContract } from "../lib/contract.mjs";
-import { decide, loadState, record } from "../lib/decide.mjs";
+import { decide, isScratchPath, loadState, record } from "../lib/decide.mjs";
 import { readJsonl } from "../lib/fsx.mjs";
 import { linkDir, outsideDir, symlinkSkip } from "./helpers.mjs";
 
@@ -365,4 +365,11 @@ test("decide: write budget blocks a repeat write", (t) => {
   const decision = decide(root, event("write", { path: "src/a.ts" }));
   assert.equal(decision.allow, false);
   assert.match(decision.reason, /budget/i);
+});
+
+test("decide: only a top-level scratch directory is throwaway", () => {
+  assert.equal(isScratchPath("scratch/a.md"), true);
+  assert.equal(isScratchPath("tmp/a.md"), true);
+  assert.equal(isScratchPath(".t3/scratch/a.md"), false);
+  assert.equal(isScratchPath("src/tmp/a.md"), false);
 });
