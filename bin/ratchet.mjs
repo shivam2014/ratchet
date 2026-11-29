@@ -3174,7 +3174,20 @@ function commandEvidence(args) {
     out(`  ${evidence.changes.outside.includes(p) ? "OUT " : "    "}${p}`);
   }
   out(`guard:      ${evidence.guard.events} event(s), ${evidence.guard.writes ?? "?"} write(s)`);
-  out(`exceptions: ${evidence.exceptions.amendments.length} amendment(s), ${evidence.exceptions.approvals.length} approval(s)`);
+  const accepted = evidence.exceptions.recorded ?? [];
+  out(
+    `exceptions: ${evidence.exceptions.amendments.length} amendment(s), ` +
+      `${evidence.exceptions.approvals.length} approval(s)` +
+      `${accepted.length ? `, ${accepted.length} accepted` : ""}`,
+  );
+  for (const entry of accepted) {
+    out(`  ${entry.kind}: ${entry.reason}`);
+    if (entry.paths?.length) {
+      const shown = entry.paths.slice(0, 5).join(", ");
+      const more = entry.paths.length > 5 ? `, +${entry.paths.length - 5}` : "";
+      out(`    ${entry.paths.length} path(s): ${shown}${more}`);
+    }
+  }
   out(`rules:      ${evidence.rules.configured ? `${evidence.rules.total} rule(s), ${evidence.rules.errors} error(s)` : "not configured"}`);
   if (evidence.ci.recorded) {
     out(`ci:         ${evidence.ci.state}  ${evidence.ci.workflow ?? "(no workflow)"}  ${evidence.ci.url ?? ""}`.trimEnd());

@@ -125,6 +125,13 @@ test("evidence: a partially observed change is refused unless accepted", (t) => 
   const result = JSON.parse(fs.readFileSync(path.join(root, ".ratchet", "runs", id, "result.json"), "utf8"));
   assert.equal(result.exceptions[0].kind, "unobserved-writes");
   assert.deepEqual(result.exceptions[0].paths, ["src/b.js"]);
+
+  // The certificate must name what the run accepted, not only count amendments.
+  const evidence = ratchet(root, ["evidence"]);
+  assert.equal(evidence.status, 0, evidence.stderr);
+  assert.match(evidence.stdout, /1 accepted/);
+  assert.match(evidence.stdout, /unobserved-writes: generated beside the task file/);
+  assert.match(evidence.stdout, /src\/b\.js/);
 });
 
 test("evidence: a zero-write git change can be accepted as an exception", (t) => {
