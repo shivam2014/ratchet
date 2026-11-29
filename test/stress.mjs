@@ -101,9 +101,14 @@ check("unsupported version rejected", r.code === 2 && /not supported/.test(r.std
 r = hook(T, { type: "tool.before", harness: "t", session_id: "s" });
 check("missing required field rejected", r.code === 2 && /needs "tool"/.test(r.stderr), `code=${r.code}`);
 
-const T2 = repo();
-r = hook(T2, { type: "tool.before", harness: "t", session_id: "s", tool: "write", input: { path: "a.ts" } });
+// A gated checkout with no contract denies a write. An ungated one allows it:
+// the gate only arms a repo that has .ratchet/config.json.
+const TG = repo();
+run(TG, ["init"]);
+r = hook(TG, { type: "tool.before", harness: "t", session_id: "s", tool: "write", input: { path: "a.ts" } });
 check("no contract: write denied", r.code === 2 && r.json.allow === false, `code=${r.code}`);
+
+const T2 = repo();
 r = hook(T2, { type: "tool.before", harness: "t", session_id: "s", tool: "read", input: { path: "a.ts" } });
 check("no contract: read allowed", r.code === 0 && r.json.allow === true, `code=${r.code}`);
 r = hook(T2, { type: "turn.stop", harness: "t", session_id: "s" });
