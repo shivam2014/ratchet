@@ -11,6 +11,11 @@ import { BIN, linkDir, outsideDir, symlinkSkip, tempRepo } from "./helpers.mjs";
 
 const LINK_SKIP = symlinkSkip("decide needs a directory link");
 
+/** Denial text uses forward slashes; compare paths on any platform. */
+function slashes(text) {
+  return String(text).replaceAll("\\", "/");
+}
+
 function emptyRepo(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ratchet-decide-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -497,7 +502,7 @@ test("decide: denials do not offer a route around the rule", (t) => {
   const outsidePath = path.join(outsideDir(t, "decide-boundary-"), "leak.txt");
   const outside = decide(root, event("write", { path: outsidePath }));
   assert.equal(outside.allow, false);
-  assert.equal(outside.reason.split("\n")[0], `${outsidePath}: denied`);
+  assert.equal(slashes(outside.reason.split("\n")[0]), `${slashes(outsidePath)}: denied`);
   assert.doesNotMatch(outside.reason, /run the command by hand/);
   assert.doesNotMatch(outside.reason, /start a contract in a repo/);
 });
@@ -646,8 +651,8 @@ test("decide: state, deny and boundary fixes name the target or the human action
   const leak = path.join(outsideDir(t, "decide-fix-boundary-"), "leak.txt");
   const boundary = decide(boundaryRoot, event("write", { path: leak }));
   assert.equal(
-    fixLine(boundary),
-    `keep the write inside ${boundaryRoot} or the temp folder; ${leak} is outside both`,
+    slashes(fixLine(boundary)),
+    `keep the write inside ${slashes(boundaryRoot)} or the temp folder; ${slashes(leak)} is outside both`,
   );
 
   const gateRoot = emptyRepo(t);
