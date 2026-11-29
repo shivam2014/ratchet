@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { applyHistory, planHistory, readHistoryRecord, scanHistory } from "../lib/history.mjs";
+import { applyHistory, applyPlan, planHistory, readHistoryRecord, scanHistory } from "../lib/history.mjs";
 
 const DAY = 86_400_000;
 const NOW = Date.parse("2026-06-01T00:00:00.000Z");
@@ -211,6 +211,71 @@ test("history apply: a current or unfinished run is never touched", (t) => {
   assert.equal(fs.existsSync(current), true);
   assert.equal(fs.existsSync(unfinished), true);
   assert.equal(readHistoryRecord(dir).length, 0);
+});
+
+test("history apply: a planned run that becomes current after planning is skipped", (t) => {
+  const dir = root(t);
+  const latest = run(dir, "latest", { daysAgo: 1 });
+  const aged = run(dir, "aged", { daysAgo: 45 });
+
+  const plan = planHistory(dir, { now: NOW, policy: POLICY });
+  assert.deepEqual(plan.actions.map((entry) => entry.run), ["aged"]);
+
+  // A session points `current` at the planned run between planning and acting.
+  // The plan was true when it was made; apply must not treat it as permission.
+  fs.writeFileSync(path.join(dir, ".ratchet", "current"), "aged\n");
+
+  const applied = applyPlan(dir, plan, { apply: true });
+  assert.equal(applied.applied, true);
+  assert.deepEqual(applied.outcomes.map((entry) => entry.status), ["skipped"]);
+  assert.equal(applied.outcomes[0].run, "aged");
+  assert.match(applied.outcomes[0].reason, /^protected: current/);
+  assert.equal(fs.existsSync(aged), true);
+  assert.equal(fs.existsSync(latest), true);
+  assert.deepEqual(readHistoryRecord(dir), []);
+  // The action ran under the state lock and released it.
+  assert.equal(fs.existsSync(path.join(dir, ".ratchet", "state.lock")), false);
+
+  // Planning itself never wrote, and the stale plan still reads as it was.
+  assert.deepEqual(plan.actions.map((entry) => entry.run), ["aged"]);
+});
+
+test("history apply: a planned run that becomes unfinished after planning is skipped", (t) => {
+  const dir = root(t);
+  run(dir, "latest", { daysAgo: 1 });
+  const aged = run(dir, "aged", { daysAgo: 45 });
+
+  const plan = planHistory(dir, { now: NOW, policy: POLICY });
+  assert.deepEqual(plan.actions.map((entry) => entry.run), ["aged"]);
+
+  // The run stops being finished between planning and acting.
+  fs.rmSync(path.join(aged, "result.json"));
+
+  const applied = applyPlan(dir, plan, { apply: true });
+  assert.equal(applied.outcomes[0].status, "skipped");
+  assert.match(applied.outcomes[0].reason, /^protected: unfinished/);
+  assert.equal(fs.existsSync(path.join(aged, "contract.json")), true);
+  assert.deepEqual(readHistoryRecord(dir), []);
+});
+
+test("history apply: protection is re-ranked at act time, not replayed from the plan", (t) => {
+  const dir = root(t);
+  const latest = run(dir, "latest", { daysAgo: 1 });
+  const aged = run(dir, "aged", { daysAgo: 45 });
+
+  const plan = planHistory(dir, { now: NOW, policy: POLICY });
+  assert.deepEqual(plan.actions.map((entry) => entry.run), ["aged"]);
+  assert.equal(plan.protected.some((entry) => entry.run === "latest" && entry.reason === "latest done"), true);
+
+  // The newest done run disappears between planning and acting, so `aged` is
+  // now the newest done run and the rank rule protects it.
+  fs.rmSync(latest, { recursive: true, force: true });
+
+  const applied = applyPlan(dir, plan, { apply: true });
+  assert.equal(applied.outcomes[0].status, "skipped");
+  assert.match(applied.outcomes[0].reason, /^protected: latest done/);
+  assert.equal(fs.existsSync(aged), true);
+  assert.deepEqual(readHistoryRecord(dir), []);
 });
 
 test("history: size pressure compacts the oldest finished run and never deletes it", (t) => {
