@@ -128,7 +128,13 @@ test("user root: a session contract coexists with the manual contract", (t) => {
     "s1",
   );
   assert.equal(mixed.status, 2);
+  assert.match(mixed.stderr, /^\[ratchet\] other\/m\.txt: denied/);
+  assert.match(mixed.stderr, /rule:    user-root scope/);
+  assert.match(mixed.stderr, /trigger: command ".*other\/m\.txt"/);
+  assert.match(mixed.stderr, /caller:  owner of /);
   assert.match(mixed.stderr, /mixed write/);
+  assert.match(mixed.stderr, /segment: 2 of 2: printf 'y' > other\/m\.txt/);
+  assert.doesNotMatch(mixed.stderr, /Split the command/);
 
   assert.equal(ratchet(root, ["check", "--session", "s1"]).status, 0);
   const done = ratchet(root, ["done", "--session", "s1"]);

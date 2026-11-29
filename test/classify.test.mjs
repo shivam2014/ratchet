@@ -231,3 +231,23 @@ test("classify: task start is only guarded when forced", () => {
   assert.equal(classifyBash("ratchet install --help").hardDeny, false);
   assert.equal(classifyBash("ratchet install --harness opencode --user").hardDeny, true);
 });
+
+test("classify: a compound line names the segment that tripped a hard rule", () => {
+  const r = classifyBash("echo ok && git push --force origin main && echo done");
+  assert.equal(r.hardDeny, true);
+  assert.equal(r.hardRule, "force-push");
+  assert.equal(r.segment, "git push --force origin main");
+  assert.deepEqual(r.segments, ["echo ok", "git push --force origin main", "echo done"]);
+});
+
+test("classify: a wrapped hard rule names the inner command", () => {
+  const r = classifyBash("printf ok && sh -c 'git push --force origin main'");
+  assert.equal(r.hardDeny, true);
+  assert.equal(r.segment, "git push --force origin main");
+});
+
+test("classify: every shell piece is available for a denial", () => {
+  const r = classifyBash("printf 'x' > src/a.ts && printf 'y' > lib/b.ts");
+  assert.deepEqual(r.segments, ["printf 'x' > src/a.ts", "printf 'y' > lib/b.ts"]);
+  assert.deepEqual(r.paths, ["src/a.ts", "lib/b.ts"]);
+});
