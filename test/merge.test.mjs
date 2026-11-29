@@ -9,6 +9,7 @@ import {
   fastForwardMerge,
   incomingPaths,
   inspectMerge,
+  mergeHistoryPath,
   mergeRecordPath,
   outsideScope,
   validateReview,
@@ -36,6 +37,14 @@ function write(root, file, text) {
 
 function readJson(file) {
   return JSON.parse(fs.readFileSync(file, "utf8"));
+}
+
+function readJsonl(file) {
+  return fs
+    .readFileSync(file, "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
 }
 
 /**
@@ -177,6 +186,99 @@ test("merge: a successful fast-forward writes the provenance record", (t) => {
     ref: null,
   });
   assert.equal(Number.isNaN(Date.parse(stored.mergedAt)), false);
+});
+
+test("merge: a second fast-forward keeps the first provenance record", (t) => {
+  const { dir, main, base } = repo(t);
+  const contract = writeContract(dir);
+  const first = commitOnBranch(dir, "feature-a", { "src/a.txt": "changed\n" });
+  run(dir, ["checkout", "-q", main]);
+
+  const one = fastForwardMerge(dir, { branch: "feature-a", contract });
+  assert.equal(one.ok, true, one.errors.join("; "));
+  assert.equal(one.merged, true);
+
+  run(dir, ["checkout", "-q", "-b", "feature-b", "feature-a"]);
+  write(dir, "src/b.ts", "b\n");
+  run(dir, ["add", "-A"]);
+  run(dir, ["commit", "-qm", "on feature-b"]);
+  const second = run(dir, ["rev-parse", "HEAD"]);
+  run(dir, ["checkout", "-q", main]);
+
+  const two = fastForwardMerge(dir, { branch: "feature-b", contract });
+  assert.equal(two.ok, true, two.errors.join("; "));
+  assert.equal(two.merged, true);
+  assert.equal(two.head, second);
+
+  const recordFile = mergeRecordPath(dir, contract);
+  const historyFile = mergeHistoryPath(dir, contract);
+  const runDirectory = path.join(dir, ".ratchet", "runs", "run-1");
+  assert.equal(path.dirname(recordFile), runDirectory);
+  assert.equal(path.dirname(historyFile), runDirectory);
+
+  // The single-record file still reads as one record, and it is the latest one.
+  const latest = readJson(recordFile);
+  assert.equal(latest.version, 1);
+  assert.equal(latest.branch, "feature-b");
+  assert.equal(latest.from, first);
+  assert.equal(latest.to, second);
+  assert.deepEqual(latest.paths, ["src/b.ts"]);
+
+  // The history keeps both merges in order, and the two records join up.
+  const history = readJsonl(historyFile);
+  assert.equal(history.length, 2);
+  assert.equal(history[0].branch, "feature-a");
+  assert.equal(history[0].from, base);
+  assert.equal(history[0].to, first);
+  assert.deepEqual(history[0].paths, ["src/a.txt"]);
+  assert.equal(history[1].branch, "feature-b");
+  assert.deepEqual(history[1], latest);
+  assert.equal(history[1].from, history[0].to);
+});
+
+test("merge: an older single record is carried into the history", (t) => {
+  const { dir, main, base } = repo(t);
+  const contract = writeContract(dir);
+  const older = {
+    version: 1,
+    branch: "legacy",
+    onto: main,
+    from: base,
+    to: base,
+    paths: ["src/legacy.txt"],
+    review: null,
+    contract: "run-1",
+    mergedAt: "2026-01-01T00:00:00.000Z",
+  };
+  write(dir, path.join(".ratchet", "runs", "run-1", "merge.json"), JSON.stringify(older, null, 2) + "\n");
+
+  const head = commitOnBranch(dir, "feature", { "src/a.txt": "changed\n" });
+  run(dir, ["checkout", "-q", main]);
+  const result = fastForwardMerge(dir, { branch: "feature", contract });
+  assert.equal(result.ok, true, result.errors.join("; "));
+  assert.equal(result.merged, true);
+
+  const history = readJsonl(mergeHistoryPath(dir, contract));
+  assert.equal(history.length, 2);
+  assert.deepEqual(history[0], older);
+  assert.equal(history[1].branch, "feature");
+  assert.equal(history[1].to, head);
+});
+
+test("merge: a failed history write is reported and keeps the latest record", (t) => {
+  const { dir, main } = repo(t);
+  const contract = writeContract(dir);
+  fs.mkdirSync(mergeHistoryPath(dir, contract), { recursive: true });
+  const head = commitOnBranch(dir, "feature", { "src/a.txt": "changed\n" });
+  run(dir, ["checkout", "-q", main]);
+
+  const result = fastForwardMerge(dir, { branch: "feature", contract });
+
+  assert.equal(result.merged, true);
+  assert.equal(result.ok, false);
+  assert.match(result.errors.join("; "), /merge history was not written/);
+  assert.equal(result.record.to, head);
+  assert.equal(readJson(mergeRecordPath(dir, contract)).to, head);
 });
 
 test("merge: a clean fast-forward appears in the ledger done reads", (t) => {
@@ -567,5 +669,14 @@ test("merge: the record lives in the run directory and falls back safely", () =>
   assert.equal(
     mergeRecordPath(root, { id: "../../escape" }),
     path.join(root, ".ratchet", "merge.json"),
+  );
+  assert.equal(
+    mergeHistoryPath(root, { id: "run-1" }),
+    path.join(root, ".ratchet", "runs", "run-1", "merges.jsonl"),
+  );
+  assert.equal(mergeHistoryPath(root, null), path.join(root, ".ratchet", "merges.jsonl"));
+  assert.equal(
+    mergeHistoryPath(root, { id: "../../escape" }),
+    path.join(root, ".ratchet", "merges.jsonl"),
   );
 });
