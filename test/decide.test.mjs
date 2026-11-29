@@ -256,6 +256,8 @@ test("decide: write with no path is denied", (t) => {
   const { root } = repo(t);
   const decision = decide(root, event("write", { content: "x" }));
   assert.equal(decision.allow, false);
+  assert.equal(decision.reason.split("\n")[0], "write tool: denied");
+  assert.match(decision.reason, /trigger: none/);
   assert.match(decision.reason, /Cannot resolve a write target/);
 });
 
@@ -372,4 +374,104 @@ test("decide: only a top-level scratch directory is throwaway", () => {
   assert.equal(isScratchPath("tmp/a.md"), true);
   assert.equal(isScratchPath(".t3/scratch/a.md"), false);
   assert.equal(isScratchPath("src/tmp/a.md"), false);
+});
+
+test("decide: a denial opens with the refused path and names rule, trigger, owner", (t) => {
+  const { root } = repo(t);
+  const decision = decide(root, event("write", { path: "lib/a.ts" }));
+  assert.equal(decision.allow, false);
+  assert.equal(decision.reason.split("\n")[0], "lib/a.ts: denied");
+  assert.match(decision.reason, /rule:    scope/);
+  assert.match(decision.reason, /trigger: path "lib\/a\.ts"/);
+  assert.match(decision.reason, /caller:  owner of /);
+  assert.equal(decision.rule, "scope");
+  assert.equal(decision.trigger, "path");
+  assert.equal(decision.caller, "owner");
+});
+
+test("decide: a no-contract denial still opens with the refused path", (t) => {
+  const root = emptyRepo(t);
+  const decision = decide(root, event("write", { path: "lib/a.ts" }));
+  assert.equal(decision.allow, false);
+  assert.equal(decision.reason.split("\n")[0], "lib/a.ts: denied");
+  assert.match(decision.reason, /rule:    contract required/);
+  assert.match(decision.reason, /trigger: path "lib\/a\.ts"/);
+  assert.match(decision.reason, /caller:  bystander \(no contract\)/);
+  assert.match(decision.reason, /No active task contract/);
+});
+
+test("decide: a guest and a bystander are named as such", (t) => {
+  const { root, contract } = repo(t);
+  contract.session_id = "lead";
+  contract.aliases = ["worker"];
+  saveContract(root, contract);
+
+  const guest = decide(root, { harness: "test", session_id: "worker", tool: "write", input: { path: "lib/a.ts" } });
+  assert.equal(guest.allow, false);
+  assert.equal(guest.caller, "guest");
+  assert.match(guest.reason, /caller:  guest of /);
+
+  const owner = decide(root, { harness: "test", session_id: "lead", tool: "write", input: { path: "lib/a.ts" } });
+  assert.equal(owner.caller, "owner");
+
+  // A manual contract has no lead, so a harness session using it is a bystander.
+  const manual = repo(t);
+  const bystander = decide(manual.root, {
+    harness: "test",
+    session_id: "stranger",
+    tool: "write",
+    input: { path: "lib/a.ts" },
+  });
+  assert.equal(bystander.allow, false);
+  assert.equal(bystander.caller, "bystander");
+  assert.match(bystander.reason, /caller:  bystander of /);
+});
+
+test("decide: a compound bash denial names the failing segment", (t) => {
+  const { root } = repo(t, { scope: ["src/**"] });
+  const decision = decide(root, event("bash", { command: "printf 'x' > src/a.ts && printf 'y' > lib/b.ts" }));
+  assert.equal(decision.allow, false);
+  assert.equal(decision.reason.split("\n")[0], "lib/b.ts: denied");
+  assert.match(decision.reason, /segment: 2 of 2: printf 'y' > lib\/b\.ts/);
+});
+
+test("decide: a compound hard-rule denial names the failing segment", (t) => {
+  const { root } = repo(t);
+  const decision = decide(root, event("bash", { command: "echo ok && git push --force origin main" }));
+  assert.equal(decision.allow, false);
+  assert.equal(decision.reason.split("\n")[0], "git push --force origin main: denied");
+  assert.match(decision.reason, /rule:    hard rule: force push \(force-push\)/);
+  assert.match(decision.reason, /segment: 2 of 2: git push --force origin main/);
+});
+
+test("decide: denials do not offer a route around the rule", (t) => {
+  const { root } = repo(t, { scope: ["src/**"] });
+  const scoped = decide(root, event("write", { path: "lib/a.ts" }));
+  assert.doesNotMatch(scoped.reason, /run the command by hand/);
+  assert.doesNotMatch(scoped.reason, /start a new contract/);
+  assert.doesNotMatch(scoped.reason, /start a contract for a different path/);
+  assert.match(scoped.reason, /ratchet task rescope --add "lib\/\*\*"/);
+
+  const outsidePath = path.join(outsideDir(t, "decide-boundary-"), "leak.txt");
+  const outside = decide(root, event("write", { path: outsidePath }));
+  assert.equal(outside.allow, false);
+  assert.equal(outside.reason.split("\n")[0], `${outsidePath}: denied`);
+  assert.doesNotMatch(outside.reason, /run the command by hand/);
+  assert.doesNotMatch(outside.reason, /start a contract in a repo/);
+});
+
+test("decide: idle and inline denials use repo-fit, language-neutral examples", (t) => {
+  const root = emptyRepo(t);
+  const idle = decide(root, event("write", { path: "lib/a.ts" }));
+  assert.match(idle.reason, /--scope "lib\/\*\*"/);
+  assert.match(idle.reason, /probe script under the temp folder/);
+  assert.doesNotMatch(idle.reason, /probe\.py/);
+  assert.doesNotMatch(idle.reason, /--scope "src\/\*\*"/);
+
+  const { root: scoped } = repo(t);
+  const inline = decide(scoped, event("bash", { command: "python3 - <<'EOF'\nprint(1)\nEOF" }));
+  assert.equal(inline.allow, false);
+  assert.match(inline.reason, /Inline interpreter code/);
+  assert.match(inline.reason, /probe script under the temp folder/);
+  assert.doesNotMatch(inline.reason, /probe\.py/);
 });
