@@ -5,8 +5,9 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 
-import { createContract, runDir, saveContract } from "../lib/contract.mjs";
+import { createContract, runDir, runsDir, saveContract } from "../lib/contract.mjs";
 import { writeJson } from "../lib/fsx.mjs";
+import { linkDir, symlinkSkip } from "./helpers.mjs";
 import {
   REVIEW_VERDICTS,
   buildReview,
@@ -15,6 +16,8 @@ import {
   reviewPath,
   validateReview,
 } from "../lib/review.mjs";
+
+const LINK_SKIP = symlinkSkip("review needs a directory link");
 
 function git(dir, ...args) {
   const result = spawnSync(
@@ -40,6 +43,40 @@ function tempDir(t, prefix) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
+}
+
+/**
+ * A git repo inside a fresh container. The extra level matters for escape
+ * tests: `../../../escape` from the runs directory must land in the container,
+ * a path the test can inspect after the call.
+ */
+function nestedRepo(t, prefix = "ratchet-review-nested-") {
+  const container = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(container, { recursive: true, force: true }));
+  const root = path.join(container, "repo");
+  fs.mkdirSync(root);
+  git(root, "init", "-q");
+  fs.writeFileSync(path.join(root, "base.txt"), "base\n");
+  git(root, "add", "-A");
+  git(root, "commit", "-qm", "base");
+  return { container, root };
+}
+
+/** A caller-built run object, shaped like a contract but never written to disk. */
+function forgedRun(id, options = {}) {
+  return {
+    id,
+    goal: options.goal ?? "review",
+    role: options.role ?? "reviewer",
+    readOnly: options.readOnly === undefined ? true : options.readOnly,
+    session_id: options.session ?? "review-session",
+    baseCommit: options.head,
+  };
+}
+
+function writeContractTo(dir, contract) {
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "contract.json"), JSON.stringify(contract));
 }
 
 function makeContract(root, options = {}) {
@@ -379,6 +416,180 @@ test("review: a non-git checkout cannot prove a clean tree or a head", (t) => {
   assert.equal(result.ok, false);
   assert.match(problemsOf(result), /not a git repository/);
   assert.match(problemsOf(result), /cannot resolve the head under review/);
+});
+
+test("review: a run that exists only as a caller object is refused", (t) => {
+  const root = tempRepo(t);
+  const head = git(root, "rev-parse", "HEAD");
+  const work = makeWork(root);
+  const reviewer = makeReviewer(root);
+
+  const fakeReviewer = forgedRun("fake-review", { head });
+  const result = recordReview(root, {
+    work,
+    reviewer: fakeReviewer,
+    verdict: "pass",
+    reason: "trust me",
+  });
+  assert.equal(result.ok, false);
+  assert.match(problemsOf(result), /no reviewer run fake-review on disk/);
+  assert.equal(fs.existsSync(reviewPath(root, "fake-review")), false);
+  assert.equal(fs.existsSync(runDir(root, "fake-review")), false);
+
+  const fakeWork = forgedRun("fake-work", { role: "coder", readOnly: false, session: "work-session", head });
+  const workResult = recordReview(root, {
+    work: fakeWork,
+    reviewer,
+    verdict: "pass",
+    reason: "trust me",
+  });
+  assert.equal(workResult.ok, false);
+  assert.match(problemsOf(workResult), /no work run fake-work on disk/);
+  assert.equal(fs.existsSync(reviewPath(root, reviewer.id)), false);
+});
+
+test("review: a run id is one path segment inside the runs directory", (t) => {
+  const { container, root } = nestedRepo(t);
+  const head = git(root, "rev-parse", "HEAD");
+  const work = makeWork(root);
+  const reviewer = makeReviewer(root);
+
+  for (const id of ["../../../escape", "../escape", "a/b", "..", ".", "C:\\escape"]) {
+    const refused = recordReview(root, {
+      work,
+      reviewer: forgedRun(id, { head }),
+      verdict: "pass",
+      reason: "outside the gate",
+    });
+    assert.equal(refused.ok, false, `id ${id} was accepted`);
+    assert.match(problemsOf(refused), /not a single path segment/, `id ${id}`);
+  }
+  assert.equal(fs.existsSync(path.join(container, "escape")), false);
+  assert.equal(fs.existsSync(path.join(container, "a")), false);
+  assert.equal(reviewPath(root, "../../../escape"), null);
+  assert.equal(loadReview(root, "../../../escape"), null);
+
+  // The id the CLI already holds keeps working, and so does a bare id.
+  const saved = recordReview(root, {
+    work: work.id,
+    reviewer: reviewer.id,
+    verdict: "pass",
+    reason: "read the diff",
+  });
+  assert.equal(saved.ok, true, problemsOf(saved));
+  assert.equal(saved.path, reviewPath(root, reviewer.id));
+  assert.equal(loadReview(root, reviewer.id).verdict, "pass");
+});
+
+test("review: a symlinked reviewer run is refused and nothing is written through it", { skip: LINK_SKIP }, (t) => {
+  const root = tempRepo(t);
+  const outside = tempDir(t, "ratchet-review-linked-");
+  const head = git(root, "rev-parse", "HEAD");
+  const work = makeWork(root);
+
+  const contract = createContract(root, {
+    goal: "linked review",
+    role: "reviewer",
+    readOnly: true,
+    scope: ["**"],
+    verify: ["node --version"],
+    maxFiles: 5,
+    maxWrites: 10,
+  });
+  contract.id = "linked-review";
+  contract.session_id = "review-session";
+  contract.baseCommit = head;
+  writeContractTo(outside, contract);
+  linkDir(outside, path.join(runsDir(root), "linked-review"));
+
+  const result = recordReview(root, {
+    work,
+    reviewer: forgedRun("linked-review", { head }),
+    verdict: "pass",
+    reason: "the link is not a run",
+  });
+  assert.equal(result.ok, false);
+  assert.match(problemsOf(result), /is a symlink/);
+  assert.equal(fs.existsSync(path.join(outside, "review.json")), false);
+});
+
+test("review: the verdict facts come from the contract on disk, not the caller's object", (t) => {
+  const root = tempRepo(t);
+  const head = git(root, "rev-parse", "HEAD");
+  const work = makeWork(root);
+  const reviewer = makeReviewer(root, { readOnly: false });
+
+  const forged = { ...reviewer, readOnly: true, session_id: "invented-review-session", baseCommit: head };
+  const result = recordReview(root, {
+    work,
+    reviewer: forged,
+    verdict: "pass",
+    reason: "forged read-only",
+  });
+  assert.equal(result.ok, false);
+  assert.match(problemsOf(result), /not a read-only contract/);
+  assert.equal(fs.existsSync(reviewPath(root, reviewer.id)), false);
+
+  assert.equal(validateReview(root, { work, reviewer: forged }).ok, false);
+});
+
+test("review: an invented session cannot stand in for the session on disk", (t) => {
+  const root = tempRepo(t);
+  const head = git(root, "rev-parse", "HEAD");
+  const work = makeWork(root, { session: "shared-session" });
+  const reviewer = makeReviewer(root, { session: "shared-session" });
+
+  const forged = forgedRun(reviewer.id, { session: "fresh-review-session", head });
+  const result = recordReview(root, {
+    work,
+    reviewer: forged,
+    verdict: "pass",
+    reason: "not independent",
+  });
+  assert.equal(result.ok, false);
+  assert.match(problemsOf(result), /must be a different session/);
+  assert.equal(fs.existsSync(reviewPath(root, reviewer.id)), false);
+});
+
+test("review: a missing run is named and the whole refusal is returned at once", (t) => {
+  const root = tempRepo(t);
+  const head = git(root, "rev-parse", "HEAD");
+  const work = makeWork(root);
+
+  const result = recordReview(root, {
+    work,
+    reviewer: forgedRun("no-such-run", { head }),
+    verdict: "pass",
+    reason: "missing",
+  });
+  assert.equal(result.ok, false);
+  assert.match(problemsOf(result), /no reviewer run no-such-run on disk/);
+  assert.match(problemsOf(result), /both runs exist/);
+  assert.equal(fs.existsSync(runDir(root, "no-such-run")), false);
+
+  const both = recordReview(root, {
+    work: "no-such-work",
+    reviewer: "no-such-run",
+    verdict: "pass",
+    reason: "missing",
+  });
+  assert.equal(both.ok, false);
+  assert.match(problemsOf(both), /no work run no-such-work on disk/);
+  assert.match(problemsOf(both), /no reviewer run no-such-run on disk/);
+  assert.equal(both.record, null);
+});
+
+test("review: a run directory must hold the contract it names", (t) => {
+  const root = tempRepo(t);
+  const work = makeWork(root);
+  const reviewer = makeReviewer(root);
+  const file = path.join(runDir(root, reviewer.id), "contract.json");
+  writeJson(file, { ...JSON.parse(fs.readFileSync(file, "utf8")), id: "another-run" });
+
+  const result = recordReview(root, { work, reviewer, verdict: "pass", reason: "mismatched id" });
+  assert.equal(result.ok, false);
+  assert.match(problemsOf(result), /declares contract id another-run/);
+  assert.equal(fs.existsSync(reviewPath(root, reviewer.id)), false);
 });
 
 test("review: loadReview is empty for an absent or foreign artifact", (t) => {
