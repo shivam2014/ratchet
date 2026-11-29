@@ -19,6 +19,25 @@ import {
 
 const LINK_SKIP = symlinkSkip("review needs a directory link");
 
+let fileLinkProbe;
+/** Whether this host allows a file symlink; Windows may refuse without elevation. */
+function canLinkFile() {
+  if (fileLinkProbe !== undefined) return fileLinkProbe;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ratchet-review-link-probe-"));
+  try {
+    fs.writeFileSync(path.join(dir, "target"), "");
+    fs.symlinkSync(path.join(dir, "target"), path.join(dir, "link"), "file");
+    fileLinkProbe = true;
+  } catch {
+    fileLinkProbe = false;
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  return fileLinkProbe;
+}
+
+const FILE_LINK_SKIP = canLinkFile() ? false : "file links are not permitted on this host";
+
 function git(dir, ...args) {
   const result = spawnSync(
     "git",
@@ -511,6 +530,77 @@ test("review: a symlinked reviewer run is refused and nothing is written through
   assert.equal(result.ok, false);
   assert.match(problemsOf(result), /is a symlink/);
   assert.equal(fs.existsSync(path.join(outside, "review.json")), false);
+});
+
+test("review: a symlinked artifact is refused and nothing is written through it", { skip: FILE_LINK_SKIP }, (t) => {
+  const { container, root } = nestedRepo(t);
+  const work = makeWork(root);
+  const reviewer = makeReviewer(root);
+  const file = reviewPath(root, reviewer.id);
+  const target = path.join(container, "captured-review.json");
+  const sentinel = JSON.stringify({ marker: "outside" });
+  fs.writeFileSync(target, sentinel);
+  fs.symlinkSync(target, file, "file");
+
+  const refused = recordReview(root, { work, reviewer, verdict: "pass", reason: "not through a link" });
+  assert.equal(refused.ok, false);
+  assert.match(problemsOf(refused), /is a symlink/);
+  assert.equal(fs.readFileSync(target, "utf8"), sentinel);
+  assert.equal(fs.lstatSync(file).isSymbolicLink(), true);
+
+  // overwrite replaces a record, never a link: it must refuse too.
+  const overwrite = recordReview(root, {
+    work,
+    reviewer,
+    verdict: "pass",
+    reason: "not through a link",
+    overwrite: true,
+  });
+  assert.equal(overwrite.ok, false);
+  assert.match(problemsOf(overwrite), /is a symlink/);
+  assert.equal(fs.readFileSync(target, "utf8"), sentinel);
+  assert.equal(fs.lstatSync(file).isSymbolicLink(), true);
+
+  // A dangling link is refused even though its target does not exist.
+  fs.unlinkSync(file);
+  fs.rmSync(target);
+  fs.symlinkSync(target, file, "file");
+  const dangling = recordReview(root, { work, reviewer, verdict: "pass", reason: "dangling link" });
+  assert.equal(dangling.ok, false);
+  assert.match(problemsOf(dangling), /is a symlink/);
+  assert.equal(fs.existsSync(target), false);
+  assert.equal(fs.lstatSync(file).isSymbolicLink(), true);
+});
+
+test("review: a non-regular artifact path is refused", (t) => {
+  const root = tempRepo(t);
+  const work = makeWork(root);
+  const reviewer = makeReviewer(root);
+  const file = reviewPath(root, reviewer.id);
+  fs.mkdirSync(file);
+
+  const result = recordReview(root, {
+    work,
+    reviewer,
+    verdict: "pass",
+    reason: "not a file",
+    overwrite: true,
+  });
+  assert.equal(result.ok, false);
+  assert.match(problemsOf(result), /not a regular file/);
+  assert.equal(fs.lstatSync(file).isDirectory(), true);
+  assert.deepEqual(fs.readdirSync(file), []);
+});
+
+test("review: loadReview refuses a linked artifact", { skip: FILE_LINK_SKIP }, (t) => {
+  const root = tempRepo(t);
+  const reviewer = makeReviewer(root);
+  const file = reviewPath(root, reviewer.id);
+  const target = path.join(root, "captured-review.json");
+  fs.writeFileSync(target, JSON.stringify({ version: 1, verdict: "pass" }));
+  fs.symlinkSync(target, file, "file");
+
+  assert.equal(loadReview(root, reviewer.id), null);
 });
 
 test("review: the verdict facts come from the contract on disk, not the caller's object", (t) => {
