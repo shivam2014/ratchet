@@ -343,6 +343,129 @@ test("history: an over-budget store reports the residual and still deletes nothi
   assert.equal(fs.existsSync(path.join(latest, "compact.json")), false);
 });
 
+test("history apply: a forged plan cannot remove a run the age limit still keeps", (t) => {
+  const dir = root(t);
+  const anchor = run(dir, "anchor", { daysAgo: 1 });
+  const young = run(dir, "young", { daysAgo: 2 });
+
+  // `plannedAt` is caller data, not the store. Here it claims 1970, which would
+  // make every run ancient if apply measured age against the plan instead of
+  // the moment it acts.
+  const forged = {
+    plannedAt: "1970-01-01T00:00:00.000Z",
+    policy: POLICY,
+    actions: [{ run: "young", action: "remove", reason: "forged", bytes: 0, removed: [], finishedAt: at(2) }],
+  };
+
+  const applied = applyPlan(dir, forged, { apply: true, now: NOW });
+  assert.equal(applied.outcomes.length, 1);
+  assert.equal(applied.outcomes[0].status, "skipped");
+  assert.match(applied.outcomes[0].reason, /^age: finished 2\.0 day\(s\) ago, within the 30-day limit$/);
+  assert.equal(fs.existsSync(young), true);
+  assert.equal(fs.existsSync(anchor), true);
+  assert.deepEqual(readHistoryRecord(dir), []);
+});
+
+test("history apply: a forged plan cannot remove anything when no age limit is set", (t) => {
+  const dir = root(t);
+  run(dir, "anchor", { daysAgo: 1 });
+  const aged = run(dir, "aged", { daysAgo: 400 });
+
+  const forged = {
+    plannedAt: at(0),
+    policy: { ...POLICY, maxAgeDays: null },
+    actions: [{ run: "aged", action: "remove", reason: "forged", bytes: 0, removed: [] }],
+  };
+
+  const applied = applyPlan(dir, forged, { apply: true, now: NOW });
+  assert.equal(applied.outcomes[0].status, "skipped");
+  assert.match(applied.outcomes[0].reason, /^age: no age limit is set$/);
+  assert.equal(fs.existsSync(aged), true);
+  assert.deepEqual(readHistoryRecord(dir), []);
+});
+
+test("history apply: a forged plan cannot compact while the store is inside the byte budget", (t) => {
+  const dir = root(t);
+  const big = run(dir, "big", { daysAgo: 2, events: 400 });
+  run(dir, "anchor", { daysAgo: 1 });
+
+  const forged = {
+    plannedAt: at(0),
+    policy: { ...POLICY, maxAgeDays: null, maxBytes: 10 * 1024 * 1024 },
+    actions: [{ run: "big", action: "compact", reason: "forged", bytes: 1, removed: ["events.jsonl"] }],
+  };
+
+  const applied = applyPlan(dir, forged, { apply: true, now: NOW });
+  assert.equal(applied.outcomes[0].status, "skipped");
+  assert.match(applied.outcomes[0].reason, /^size: finished history is .*, within the .* limit$/);
+  assert.equal(fs.existsSync(path.join(big, "events.jsonl")), true);
+  assert.equal(fs.existsSync(path.join(big, "compact.json")), false);
+  assert.deepEqual(readHistoryRecord(dir), []);
+});
+
+test("history apply: a forged plan cannot compact a newer run while an older one can give", (t) => {
+  const dir = root(t);
+  const older = run(dir, "older", { daysAgo: 20, events: 300 });
+  const newer = run(dir, "newer", { daysAgo: 2, events: 300 });
+  run(dir, "anchor", { daysAgo: 1 });
+
+  const forged = {
+    plannedAt: at(0),
+    policy: { ...POLICY, maxAgeDays: null, maxBytes: 1 },
+    actions: [{ run: "newer", action: "compact", reason: "forged", bytes: 1, removed: ["events.jsonl"] }],
+  };
+
+  const applied = applyPlan(dir, forged, { apply: true, now: NOW });
+  assert.equal(applied.outcomes[0].status, "skipped");
+  assert.equal(applied.outcomes[0].reason, "size: older is older and still compactable");
+  assert.equal(fs.existsSync(path.join(newer, "events.jsonl")), true);
+  assert.equal(fs.existsSync(path.join(older, "events.jsonl")), true);
+  assert.deepEqual(readHistoryRecord(dir), []);
+});
+
+test("history apply: an entry outside the plan vocabulary is skipped, not guessed", (t) => {
+  const dir = root(t);
+  const target = run(dir, "target", { daysAgo: 2, events: 100 });
+  run(dir, "anchor", { daysAgo: 1 });
+
+  const forged = {
+    plannedAt: at(0),
+    policy: { ...POLICY, maxAgeDays: null, maxBytes: 1 },
+    actions: [null, { run: "target", action: "trash" }],
+  };
+
+  const applied = applyPlan(dir, forged, { apply: true, now: NOW });
+  assert.deepEqual(applied.outcomes.map((entry) => entry.status), ["skipped", "skipped"]);
+  assert.match(applied.outcomes[0].reason, /^not a plan action$/);
+  assert.match(applied.outcomes[1].reason, /^unknown action: trash$/);
+  assert.equal(fs.existsSync(path.join(target, "events.jsonl")), true);
+  assert.equal(fs.existsSync(path.join(target, "compact.json")), false);
+});
+
+test("history apply: one plan can compact two runs, each rechecked against the budget", (t) => {
+  const dir = root(t);
+  run(dir, "latest", { daysAgo: 1, events: 100 });
+  const middle = run(dir, "middle", { daysAgo: 10, events: 1500 });
+  const oldest = run(dir, "oldest", { daysAgo: 20, events: 1500 });
+
+  const before = scanHistory(dir, { now: NOW, policy: POLICY });
+  const oldestEvents = fs.statSync(path.join(oldest, "events.jsonl")).size;
+  const policy = {
+    ...POLICY,
+    maxAgeDays: null,
+    maxBytes: before.totals.finishedBytes - oldestEvents - 1024,
+  };
+
+  const plan = planHistory(dir, { now: NOW, policy });
+  assert.deepEqual(plan.actions.map((entry) => entry.run), ["oldest", "middle"]);
+
+  const applied = applyPlan(dir, plan, { apply: true, now: NOW });
+  assert.deepEqual(applied.outcomes.map((entry) => entry.status), ["applied", "applied"]);
+  assert.equal(fs.existsSync(path.join(oldest, "compact.json")), true);
+  assert.equal(fs.existsSync(path.join(middle, "compact.json")), true);
+  assert.equal(readHistoryRecord(dir).length, 2);
+});
+
 test("history: unknown entries are ignored and invalid policy values are refused", (t) => {
   const dir = root(t);
   const notes = path.join(dir, ".ratchet", "runs", "notes");
