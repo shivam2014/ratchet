@@ -4,8 +4,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { browserHome, socketPath } from "../lib/browser.mjs";
+import { browserHome, chromePath, socketPath } from "../lib/browser.mjs";
 import { buildProfile } from "../lib/sandbox.mjs";
+
+const WINDOWS = process.platform === "win32";
 
 const BIN = path.join(import.meta.dirname, "..", "bin", "ratchet.mjs");
 const ROOT = path.join(import.meta.dirname, "..");
@@ -96,7 +98,7 @@ test("browser start serves status and stop removes the socket", { timeout: 30000
   assert.equal(fs.existsSync(socketPath(home)), false, "socket was not removed");
 });
 
-test("browser start replaces a stale socket and pid", { timeout: 30000 }, (t) => {
+test("browser start replaces a stale socket and pid", { timeout: 30000, skip: WINDOWS }, (t) => {
   const home = temp(t);
   fs.mkdirSync(browserHome(home), { recursive: true });
   fs.writeFileSync(path.join(browserHome(home), "browser.pid"), "999999\n");
@@ -128,10 +130,19 @@ test("two concurrent starts leave one supervisor", { timeout: 40000 }, async (t)
   assert.match(after.stdout, /browser: absent/);
 });
 
+function hasChrome() {
+  try {
+    chromePath();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function chromePids(profile) {
   const out = execFileSync("/bin/ps", ["-Awwo", "pid=,command="], { encoding: "utf8" });
   return out.split("\n")
-    .filter((line) => line.includes("Google Chrome") && line.includes(`--user-data-dir=${profile}`))
+    .filter((line) => line.includes("--headless") && line.includes(`--user-data-dir=${profile}`))
     .map((line) => Number(line.trim().split(/\s+/, 1)[0]))
     .filter((pid) => Number.isInteger(pid) && pid > 0);
 }
@@ -149,7 +160,7 @@ function statusJson(home) {
   return JSON.parse(cli(home, ["status", "--json"]).stdout);
 }
 
-test("browser acquire and release clean up Chrome and profile", { timeout: 60000 }, async (t) => {
+test("browser acquire and release clean up Chrome and profile", { timeout: 60000, skip: WINDOWS || !hasChrome() }, async (t) => {
   const home = temp(t);
   const started = cli(home, ["start"]);
   assert.equal(started.status, 0, started.stderr);
@@ -167,7 +178,7 @@ test("browser acquire and release clean up Chrome and profile", { timeout: 60000
     "lease was not cleaned up");
 });
 
-test("owner death reaps the lease and its Chrome", { timeout: 60000 }, async (t) => {
+test("owner death reaps the lease and its Chrome", { timeout: 60000, skip: WINDOWS || !hasChrome() }, async (t) => {
   const home = temp(t);
   assert.equal(cli(home, ["start"]).status, 0);
   const owner = spawn("/bin/sleep", ["60"], { stdio: "ignore" });
@@ -185,7 +196,7 @@ test("owner death reaps the lease and its Chrome", { timeout: 60000 }, async (t)
     "Chrome or profile survived the reap");
 });
 
-test("browser run passes the address and releases on exit", { timeout: 60000 }, async (t) => {
+test("browser run passes the address and releases on exit", { timeout: 60000, skip: WINDOWS || !hasChrome() }, async (t) => {
   const home = temp(t);
   const script = path.join(home, "child.mjs");
   fs.writeFileSync(script, [
@@ -219,7 +230,7 @@ test("sandbox profile denies direct Chrome execution", { timeout: 30000 }, (t) =
   assert.notEqual(result.status, 0, "Chrome ran inside the sandbox");
 });
 
-test("browser audit reports an unmanaged headless Chrome", { timeout: 60000 }, async (t) => {
+test("browser audit reports an unmanaged headless Chrome", { timeout: 60000, skip: process.platform !== "darwin" }, async (t) => {
   const home = temp(t);
   const chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
   if (!fs.existsSync(chrome)) {
