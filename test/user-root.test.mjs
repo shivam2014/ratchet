@@ -132,6 +132,10 @@ test("user root: a session contract coexists with the manual contract", (t) => {
   assert.match(mixed.stderr, /rule:    user-root scope/);
   assert.match(mixed.stderr, /trigger: command ".*other\/m\.txt"/);
   assert.match(mixed.stderr, /caller:  owner of /);
+  assert.match(
+    mixed.stderr,
+    /fix:     ratchet task start --force --user --attest --role coder --goal "unblock other\/m\.txt" --scope "Documents\/Resume\/\*\*" --scope "other\/\*\*"/,
+  );
   assert.match(mixed.stderr, /mixed write/);
   assert.match(mixed.stderr, /segment: 2 of 2: printf 'y' > other\/m\.txt/);
   assert.doesNotMatch(mixed.stderr, /Split the command/);

@@ -21,6 +21,24 @@ const BRIEF = [
   "```",
 ].join("\n");
 
+const FIX_PREFIX = "  fix:     ";
+
+/** The fix line, which must sit directly under the caller in every denial. */
+function fixLine(decision) {
+  const lines = String(decision.reason).split("\n");
+  const caller = lines.findIndex((line) => line.startsWith("  caller:"));
+  assert.ok(caller >= 0, `no caller line:\n${decision.reason}`);
+  assert.ok(
+    lines[caller + 1]?.startsWith(FIX_PREFIX),
+    `fix is not directly under the caller:\n${decision.reason}`,
+  );
+  const fix = lines[caller + 1].slice(FIX_PREFIX.length).trim();
+  assert.equal(decision.fix, fix, "the decision field must match the text");
+  assert.ok(fix.length > 0, "the fix is empty");
+  assert.doesNotMatch(fix, /<[^>]*>/, `the fix still carries a placeholder: ${fix}`);
+  return fix;
+}
+
 function complete(extra = {}) {
   return {
     target_agent: "explore",
@@ -244,9 +262,48 @@ test("delegate: a refusal carries the same rule, trigger and caller as every den
   assert.match(decision.reason, /rule:    delegate-brief/);
   assert.match(decision.reason, /trigger: delegate "subagent"/);
   assert.match(decision.reason, /caller:  bystander \(no contract\)/);
+  assert.equal(
+    fixLine(decision),
+    'add a delegate block to "prompt" with goal, walls, verify, open',
+  );
   assert.equal(decision.rule, "delegate-brief");
   assert.equal(decision.trigger, "delegate");
   assert.equal(decision.caller, "bystander");
+});
+
+test("delegate: every refusal names the fix with the real field and missing keys", () => {
+  const noBlock = delegateDecision(null, {
+    tool: "subagent",
+    input: { prompt: "apply these edits" },
+  });
+  assert.equal(fixLine(noBlock), 'add a delegate block to "prompt" with goal, walls, verify, open');
+
+  const incomplete = delegateDecision(null, {
+    input: { prompt: "```delegate\ngoal: ship\nwalls: none broken\n```" },
+  });
+  assert.equal(fixLine(incomplete), "add the missing delegate block fields: verify, open");
+
+  const template = delegateDecision(null, { input: { prompt: DELEGATE_TEMPLATE } });
+  assert.equal(fixLine(template), "fill in the delegate block fields: goal, walls, verify, open");
+
+  const conflict = delegateDecision(null, {
+    tool: "delegate_task",
+    input: { prompt: BRIEF, task: "MUST FIX\nlib/a.js:12 rename it" },
+  });
+  assert.equal(
+    fixLine(conflict),
+    'pass one brief in "task" and remove the different text from "prompt"',
+  );
+
+  const noText = delegateDecision(null, { tool: "delegate_task", input: { description: "x" } });
+  assert.equal(
+    fixLine(noText),
+    'pass the brief in "task" as a delegate block with goal, walls, verify, open',
+  );
+
+  const complete = delegateDecision(null, { input: { prompt: BRIEF } });
+  assert.equal(complete.allow, true);
+  assert.equal(complete.fix, undefined, "an allow carries no fix");
 });
 
 test("delegate: an incomplete block names exactly the missing fields", () => {

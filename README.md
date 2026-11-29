@@ -80,6 +80,23 @@ Hard rules are evaluated on the parsed command's argv, not on raw text. A heredo
 
 `ratchet guard` returns `{"allow":true|false,"reason":"...","paths":[...]}` and exits 0 or 2. `--format claude` emits the `PreToolUse` JSON shape.
 
+### Every denial names the fix
+
+A denial states the rule it broke and the one sanctioned action that resolves it. The fix sits directly under the caller and is filled with the values of that denial, so it can be pasted into a terminal or followed without a second question:
+
+```text
+lib/a.ts: denied
+  rule:    scope
+  trigger: path "lib/a.ts"
+  caller:  owner of 20261129-180523-every-denial-names-its-fix (lead ses_abc)
+  fix:     ratchet task rescope --add "lib/**" --reason "widen for lib/a.ts"
+  lib/a.ts is outside scope [src/**].
+  Widen this contract: ratchet task rescope --add "lib/**" --reason "widen for lib/a.ts"
+  Or write inside the current scope: src/**.
+```
+
+The line uses the real path, scope glob, run id, rule id or budget number; it never contains a placeholder. A rule with no in-task route says so and names what a human must change, for example `none in this task; a human or the ratchet CLI must change .ratchet/config.json`. A rule with two real options names the primary in the fix and keeps the alternative in the detail. The same line travels in the decision as `fix` and in the event row, so a report after the fact still shows how the denial could have been resolved. The fix never widens a rule: a contract deny stays denied, and the fix says rescope cannot widen it.
+
 ## Install
 
 ```bash
