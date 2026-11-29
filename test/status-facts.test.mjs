@@ -105,6 +105,30 @@ test("status facts: stranded runs are named by id in both views", (t) => {
   }
 });
 
+test("status facts: the stale-pointer advice is a command that clears it", (t) => {
+  const dir = repo(t);
+  assert.equal(start(dir, { goal: "finished run", session: "stale-facts" }).status, 0);
+  const id = current(dir);
+  fs.writeFileSync(path.join(dir, ".ratchet", "runs", id, "result.json"), "{}\n");
+
+  const view = ratchet(dir, ["status"]);
+  assert.equal(view.status, 0, view.stderr);
+  const advice = view.stdout.match(/clear with: ratchet abandon --run (\S+) --reason "stale pointer"/);
+  assert.ok(advice, view.stdout);
+  assert.equal(advice[1], id);
+
+  const cleared = ratchet(dir, ["abandon", "--run", advice[1], "--reason", "stale pointer"]);
+  assert.equal(cleared.status, 0, cleared.stderr);
+  assert.match(cleared.stdout, /CLEARED/);
+  assert.match(cleared.stdout, /already closed/);
+  assert.equal(fs.existsSync(path.join(dir, ".ratchet", "current")), false);
+
+  const after = ratchet(dir, ["status"]);
+  assert.equal(after.status, 0, after.stderr);
+  assert.match(after.stdout, /contract: none/);
+  assert.doesNotMatch(after.stdout, /stale:/);
+});
+
 test("status facts: every live contract is named by id, not just counted", (t) => {
   const dir = repo(t);
   assert.equal(start(dir, { goal: "writer facts", session: "s-writer" }).status, 0);

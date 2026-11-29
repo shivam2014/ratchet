@@ -11,7 +11,6 @@ import {
   readJsonl,
   readText,
   repoRel,
-  slug,
   stateDir,
   timestampId,
   writeJson,
@@ -61,7 +60,7 @@ import { architectureCheck } from "../lib/architecture.mjs";
 import { APPROVABLE_RULES } from "../lib/classify.mjs";
 import { DELEGATE_RULE } from "../lib/delegate.mjs";
 import { detectSandbox, quote as shellQuote, runSandboxed } from "../lib/sandbox.mjs";
-import { routePrompt } from "../lib/route.mjs";
+import { routePrompt, writerConflictHint, writerWorktreeHint } from "../lib/route.mjs";
 import { rootForEvent, repoBoundary, isUserRoot } from "../lib/roots.mjs";
 import { matchesAny } from "../lib/glob.mjs";
 import { auditRules } from "../lib/rules.mjs";
@@ -758,35 +757,97 @@ function normaliseScope(root, value, flag = "--scope") {
 }
 
 /**
- * A repo checkout has one index and one staging area. Name a sibling worktree,
- * not a shared root, so the second writer can start without racing the first.
+ * The ownership and one-writer rules for `task start`. The caller runs it once
+ * for an early answer and again under the state lock, where it is authoritative:
+ * two starts that both read the live set before either saves both used to pass.
+ * A refusal is returned as lines, never raised, so the lock is always released.
  */
-function writerWorktreeHint(root, contract) {
-  const base = path.basename(root) || "repo";
-  const label = slug(leadSession(contract) || contract.goal || contract.id, 24);
-  const target = path.join(path.dirname(root), `${base}-${label}`);
-  const branch = `ratchet/${label}`;
-  return [
-    `  git worktree add ${shellQuote(target)} -b ${shellQuote(branch)}`,
-    `  cd ${shellQuote(target)} && ratchet init && ratchet task start ...`,
-  ].join("\n");
-}
+function startAdmission(root, { sessionId = null, userRoot = false, readOnly = false, role = "coder", force = false }) {
+  const live = liveRuns(root);
+  const owned = sessionId
+    ? live.filter((contract) => leadSession(contract) === sessionId)
+    : live.filter((contract) => !isSessionBound(contract));
+  const workerFor = sessionId
+    ? live.filter(
+        (contract) =>
+          !owned.includes(contract) &&
+          contractSessions(contract).includes(sessionId) &&
+          leadSession(contract) !== sessionId,
+      )
+    : [];
+  const blockers = live.filter((contract) => {
+    if (owned.includes(contract) || workerFor.includes(contract)) return false;
+    // A user root is shared: the human CLI's manual contract, or another
+    // session's contract, does not block this session's own boundary. A second
+    // manual contract still cannot shadow the first.
+    if (userRoot) return sessionId ? false : !isSessionBound(contract);
+    return sessionId ? !isSessionBound(contract) : true;
+  });
 
-function refuseSecondWriter(root, contract, sessionId = null) {
-  const lead = leadSession(contract);
-  fail(
-    [
-      `REFUSED: ${contract.id} is already writing in this checkout.`,
-      `A repo root has one shared index and staging area; a second writer contract would race it (${contract.goal}).`,
-      "Use a separate worktree for the new contract:",
-      writerWorktreeHint(root, contract),
-      ...(sessionId
-        ? [`or attach this session to it: ratchet task bind --session ${sessionId} --run ${contract.id}`]
-        : []),
-      `or finish the live writer: ratchet done${lead ? ` --session ${lead}` : ""}`,
-      `or close it: ratchet abandon --run ${contract.id} --reason "..."`,
-    ].join("\n"),
+  if (workerFor.length) {
+    const first = workerFor[0];
+    return {
+      refusal: [
+        `session ${sessionId} is bound as a worker alias of ${first.id} (lead: ${leadSession(first) || "manual"})`,
+        "a worker does not start a second contract; its lead owns the boundary",
+        `finish it with: ratchet done --session ${leadSession(first) || "<lead>"}`,
+        `or close it with: ratchet abandon --run ${first.id} --reason "..."`,
+      ],
+    };
+  }
+
+  // A repo root has one index and one staging area: a reader may join, but a
+  // second writer must take its own worktree.
+  const otherLive = live.filter(
+    (contract) => !owned.includes(contract) && !workerFor.includes(contract),
   );
+  if (!userRoot && !readOnly && role !== "deploy") {
+    const writer = otherLive.find((contract) => isWriterContract(contract));
+    if (writer) return { refusal: writerConflictHint(root, writer, sessionId) };
+  }
+
+  if (blockers.length) {
+    const first = blockers[0];
+    return {
+      refusal: sessionId
+        ? [
+            `a manual contract is still live: ${first.id} (${lastWriteLine(root, first.id)})`,
+            "a session cannot replace the human CLI's contract",
+            "finish it with: ratchet done",
+            'or close it with: ratchet abandon --reason "..."',
+            `or attach this session to it: ratchet task bind --session ${sessionId} --run ${first.id}`,
+          ]
+        : [
+            `${blockers.length} session-bound contract(s) are live: ${blockers.map((c) => c.id).join(", ")}`,
+            "a manual contract would make this checkout multi-live without a session owner",
+            "finish each with: ratchet done --session <id>",
+            'or close one with: ratchet abandon --run <id> --reason "..."',
+            "start a session contract instead: ratchet task start --session <id> ...",
+            "one worktree per lead is still the safest split",
+          ],
+    };
+  }
+
+  // A live contract the caller does not force away is the first refusal: it
+  // names the owner and the two ways out.
+  if (owned.length && !force) {
+    const first = owned[0];
+    return {
+      refusal: [
+        `a contract is still live: ${first.id}`,
+        sessionId ? `finish it with: ratchet done --session ${sessionId}` : "finish it with: ratchet done",
+        sessionId
+          ? `or close it with: ratchet abandon --session ${sessionId} --reason "..."`
+          : 'or close it with: ratchet abandon --reason "..."',
+        "or replace it with: ratchet task start --force ... (records the old one as abandoned)",
+        ...(!userRoot && isWriterContract(first)
+          ? ["or run the new task in a separate worktree:", writerWorktreeHint(root, first)]
+          : []),
+      ],
+    };
+  }
+
+  return { live, owned };
 }
 
 function commandTask(args) {
@@ -859,102 +920,19 @@ function commandTask(args) {
     if (dirty) fail(dirty);
   }
 
-  // One live contract per checkout is the safe default. A session-bound start
-  // may join other session-bound contracts, but a manual contract still keeps
-  // the old single-contract rule: it has no session to own a second boundary.
-  const live = liveRuns(root);
-  const owned = sessionId
-    ? live.filter((contract) => leadSession(contract) === sessionId)
-    : live.filter((contract) => !isSessionBound(contract));
-  const workerFor = sessionId
-    ? live.filter(
-        (contract) =>
-          !owned.includes(contract) &&
-          contractSessions(contract).includes(sessionId) &&
-          leadSession(contract) !== sessionId,
-      )
-    : [];
-  const blockers = live.filter((contract) => {
-    if (owned.includes(contract) || workerFor.includes(contract)) return false;
-    // A user root is shared: the human CLI's manual contract, or another
-    // session's contract, does not block this session's own boundary. A second
-    // manual contract still cannot shadow the first.
-    if (userRoot) return sessionId ? false : !isSessionBound(contract);
-    return sessionId ? !isSessionBound(contract) : true;
-  });
+  const readOnly = taskReadOnly(args);
+  // A friendly early refusal keeps the familiar order: a live writer is named
+  // before the new contract's arguments are judged. The same rule runs again
+  // under the lock, where it is authoritative.
+  const early = startAdmission(root, { sessionId, userRoot, readOnly, role, force: args.has("force") });
+  if (early.refusal) fail(early.refusal.join("\n"));
 
-  if (workerFor.length) {
-    const first = workerFor[0];
-    fail(
-      [
-        `session ${sessionId} is bound as a worker alias of ${first.id} (lead: ${leadSession(first) || "manual"})`,
-        "a worker does not start a second contract; its lead owns the boundary",
-        `finish it with: ratchet done --session ${leadSession(first) || "<lead>"}`,
-        `or close it with: ratchet abandon --run ${first.id} --reason "..."`,
-      ].join("\n"),
-    );
-  }
-
-  // A repo root has one index and one staging area: a reader may join, but a
-  // second writer must take its own worktree. Check this before --force
-  // abandons anything and before the new contract writes state.
-  const otherLive = live.filter(
-    (contract) => !owned.includes(contract) && !workerFor.includes(contract),
-  );
-  if (!userRoot && !taskReadOnly(args) && role !== "deploy") {
-    const writer = otherLive.find((contract) => isWriterContract(contract));
-    if (writer) refuseSecondWriter(root, writer, sessionId);
-  }
-
-  if (blockers.length) {
-    const first = blockers[0];
-    fail(
-      (sessionId
-        ? [
-            `a manual contract is still live: ${first.id} (${lastWriteLine(root, first.id)})`,
-            "a session cannot replace the human CLI's contract",
-            "finish it with: ratchet done",
-            'or close it with: ratchet abandon --reason "..."',
-            `or attach this session to it: ratchet task bind --session ${sessionId} --run ${first.id}`,
-          ]
-        : [
-            `${blockers.length} session-bound contract(s) are live: ${blockers.map((c) => c.id).join(", ")}`,
-            "a manual contract would make this checkout multi-live without a session owner",
-            "finish each with: ratchet done --session <id>",
-            'or close one with: ratchet abandon --run <id> --reason "..."',
-            "start a session contract instead: ratchet task start --session <id> ...",
-            "one worktree per lead is still the safest split",
-          ]
-      ).join("\n"),
-    );
-  }
-
-  // A live contract the caller does not force away is the first refusal: it
-  // names the owner and the two ways out.
-  if (owned.length && !args.has("force")) {
-    const first = owned[0];
-    fail(
-      [
-        `a contract is still live: ${first.id}`,
-        sessionId ? `finish it with: ratchet done --session ${sessionId}` : "finish it with: ratchet done",
-        sessionId
-          ? `or close it with: ratchet abandon --session ${sessionId} --reason "..."`
-          : 'or close it with: ratchet abandon --reason "..."',
-        "or replace it with: ratchet task start --force ... (records the old one as abandoned)",
-        ...(!userRoot && isWriterContract(first)
-          ? ["or run the new task in a separate worktree:", writerWorktreeHint(root, first)]
-          : []),
-      ].join("\n"),
-    );
-  }
-
-  // Validate the contract's substance before --force can abandon the old one.
+  // Validate the contract's substance before admission can abandon the old one.
   // A contract without a check that can fail certifies nothing, and a required
   // brief must exist and be complete before its hash can be locked.
-  const preflightReadOnly = taskReadOnly(args);
-  const preflightVerify = taskVerify(args, config);
-  if (!preflightReadOnly) {
-    const problem = verifyProblem(preflightVerify);
+  const verify = taskVerify(args, config);
+  if (!readOnly) {
+    const problem = verifyProblem(verify);
     if (problem) {
       fail(
         verifyRefusal(problem, {
@@ -990,18 +968,8 @@ function commandTask(args) {
     requirementsHash = brief.hash;
   }
 
-  // A contract the caller owns may be replaced on the record. This is how
-  // --force keeps working without letting one session abandon another's run.
-  if (owned.length) {
-    for (const contract of owned) {
-      abandonLive(root, contract, "superseded by a new contract (task start --force)");
-      out(`superseded: ${contract.id} (abandoned)`);
-    }
-  }
-
   const goal = String(args.one("goal", args.positional.slice(1).join(" ")) || "").trim();
   if (!goal) fail("task start needs --goal \"...\"");
-  const readOnly = taskReadOnly(args);
   const scope = isDeploy
     ? []
     : (args.all("scope").length ? splitGlobs(args.all("scope")) : config.defaults?.scope ?? [])
@@ -1048,31 +1016,55 @@ function commandTask(args) {
   const scoped = gates.length
     ? [...new Set([...scope, ...gates.map((gate) => gate.artifact), ...(args.has("bend") ? ["PROOF.bend"] : [])])]
     : scope;
-  const verify = taskVerify(args, config);
-  const contract = createContract(root, {
-    goal,
-    role,
-    readOnly,
-    userRoot: userMode || userRoot,
-    requireClean,
-    requireBrief,
-    requirementsHash,
-    scope: scoped,
-    deny,
-    gates,
-    maxFiles: Number(args.one("max-files", config.defaults?.maxFiles ?? 12)),
-    maxWrites: Number(args.one("max-writes", config.defaults?.maxWrites ?? 120)),
-    verify,
-    checkSurface: lockCheckSurface(root, verify),
+  const checkSurface = lockCheckSurface(root, verify);
+
+  // Admission and the save are one critical section: two starts that both read
+  // "no live writer" before either saved used to both create a writer. Nothing
+  // inside raises, so the lock always releases.
+  const outcome = withStateLock(root, () => {
+    const fresh = startAdmission(root, {
+      sessionId,
+      userRoot,
+      readOnly,
+      role,
+      force: args.has("force"),
+    });
+    if (fresh.refusal) return { refusal: fresh.refusal };
+
+    // A contract the caller owns may be replaced on the record. This is how
+    // --force keeps working without letting one session abandon another's run.
+    for (const contract of fresh.owned) {
+      abandonLive(root, contract, "superseded by a new contract (task start --force)");
+    }
+
+    const contract = createContract(root, {
+      goal,
+      role,
+      readOnly,
+      userRoot: userMode || userRoot,
+      requireClean,
+      requireBrief,
+      requirementsHash,
+      scope: scoped,
+      deny,
+      gates,
+      maxFiles: Number(args.one("max-files", config.defaults?.maxFiles ?? 12)),
+      maxWrites: Number(args.one("max-writes", config.defaults?.maxWrites ?? 120)),
+      verify,
+      checkSurface,
+    });
+    if (sessionId) contract.session_id = sessionId;
+    // A session contract at a user root must not take the CLI fallback from a
+    // live manual contract. The manual stays current; the session resolves its
+    // own run by id.
+    const manualLive = fresh.live.some((run) => !isSessionBound(run));
+    saveContract(root, contract, { pointer: !(userRoot && sessionId && manualLive) });
+    return { contract, superseded: fresh.owned.map((run) => run.id) };
   });
-  if (sessionId) contract.session_id = sessionId;
-  // A session contract at a user root must not take the CLI fallback from a
-  // live manual contract. The manual stays current; the session resolves its
-  // own run by id.
-  const manualLive = live.some(
-    (run) => !isSessionBound(run) && !runFinished(root, run.id) && run.id !== contract.id,
-  );
-  saveContract(root, contract, { pointer: !(userRoot && sessionId && manualLive) });
+
+  if (outcome.refusal) fail(outcome.refusal.join("\n"));
+  const contract = outcome.contract;
+  for (const id of outcome.superseded) out(`superseded: ${id} (abandoned)`);
   out(`run:     ${contract.id}`);
   if (sessionId) out(`session: ${sessionId}`);
   out(`root:    ${contract.root}`);
@@ -1314,8 +1306,10 @@ function commandHook(args) {
   let decision;
   if (event.type === "prompt.submit") {
     const routed = routePrompt(root, event);
+    // A refused route has no contract to brief, but the session still needs
+    // the reason and the command that fixes it before its first write.
     decision = {
-      context: routed.contract ? briefText(root, routed.contract) : null,
+      context: routed.contract ? briefText(root, routed.contract) : routed.hint ?? null,
       run: routed.contract?.id ?? null,
       created: routed.created,
     };
@@ -1754,10 +1748,22 @@ function commandAbandon(args) {
   const sessionId = flagValue(args, "session");
   const contract = requested ? loadRun(root, requested) : requireContract(root, sessionId);
   if (!contract) fail(`no run ${requested}`);
-  if (runFinished(root, contract.id)) fail(`run ${contract.id} is already closed`);
   if (!requested) assertLeadOwner(contract, sessionId, "abandon");
   const reason = String(args.one("reason", "")).trim();
   if (!reason) fail('abandon needs --reason "..." so the audit trail records why the contract was dropped');
+
+  // A finished run can still own the pointer after a crash or a hand-edited
+  // result. `status` tells the user to clear that with this exact command, so
+  // it must work: closing is already done, and clearing the pointer is the
+  // whole remaining effect. A finished run that is not current stays closed.
+  if (runFinished(root, contract.id)) {
+    if (!clearCurrent(root, contract.id)) fail(`run ${contract.id} is already closed`);
+    out(`CLEARED  ${contract.id} (already closed)`);
+    out("pointer: .ratchet/current cleared");
+    const remaining = liveRuns(root);
+    out(remaining.length ? `still live: ${remaining.map((run) => run.id).join(", ")}` : "released: no active contract.");
+    return;
+  }
 
   abandonLive(root, contract, reason);
   if (currentId(root) === contract.id) clearCurrent(root, contract.id);
@@ -3592,14 +3598,17 @@ const COMMAND_HELP = {
     examples: ['ratchet amend --reason "the parser test is part of the check surface now"'],
   },
   abandon: {
-    summary: "Close a live or stranded run without claiming success.",
+    summary: "Close a live or stranded run without claiming success, or clear a stale pointer.",
     usage: 'ratchet abandon --reason "..." [--run <id> | --session <id>]',
     flags: [
-      ["--run <id>", "close one run, live or stranded"],
+      ["--run <id>", "close one run, or clear the pointer when the run is already closed"],
       ["--session <id>", "close that session's contract"],
       ["--reason \"...\"", "why the run is closing (required)"],
     ],
-    examples: ['ratchet abandon --run <id> --reason "superseded"'],
+    examples: [
+      'ratchet abandon --run <id> --reason "superseded"',
+      'ratchet abandon --run <id> --reason "stale pointer"  # finished run still on .ratchet/current',
+    ],
   },
   approve: {
     summary: "Allow one operational hard rule for the lead's contract.",
@@ -3756,7 +3765,7 @@ usage:
   ratchet check [--session <id>] [--timeout 120000]
   ratchet done [--session <id>]
   ratchet amend [--session <id>] [--brief] --reason "..."  # re-baseline the locked check surface or requirements brief, on the record
-  ratchet abandon --reason "..." [--run <id> | --session <id>]  # close the live contract, or one stranded run
+  ratchet abandon --reason "..." [--run <id> | --session <id>]  # close a live or stranded run, or clear a stale pointer
   ratchet approve [--session <id>] --rule force-push --reason "..."  # allow one operational hard rule, on the record
   ratchet audit [--json]
   ratchet doctor [--harness codex,claude|all]
