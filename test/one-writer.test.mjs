@@ -3,17 +3,18 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawn } from "node:child_process";
 
 import { BIN, runNode, tempRepo } from "./helpers.mjs";
 
 const VERIFY = 'node -e "process.exit(0)"';
 
-function ratchet(cwd, args, env = process.env) {
-  return runNode([BIN, ...args], { cwd, env });
+function ratchet(cwd, args, env = process.env, input = undefined) {
+  return runNode([BIN, ...args], { cwd, env, input });
 }
 
-function start(dir, { goal, session = null, role = "coder", extra = [], env = process.env }) {
-  return ratchet(dir, [
+function startArgs({ goal, session = null, role = "coder", extra = [] }) {
+  return [
     "task", "start",
     "--role", role,
     "--goal", goal,
@@ -21,7 +22,24 @@ function start(dir, { goal, session = null, role = "coder", extra = [], env = pr
     "--verify", VERIFY,
     ...(session ? ["--session", session] : []),
     ...extra,
-  ], env);
+  ];
+}
+
+function start(dir, { goal, session = null, role = "coder", extra = [], env = process.env }) {
+  return ratchet(dir, startArgs({ goal, session, role, extra }), env);
+}
+
+/** The async twin of `start`, so eight calls really overlap. */
+function startAsync(dir, options) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [BIN, ...startArgs(options)], { cwd: dir, env: process.env });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => (stdout += chunk));
+    child.stderr.on("data", (chunk) => (stderr += chunk));
+    child.on("error", reject);
+    child.on("close", (status) => resolve({ status, stdout, stderr }));
+  });
 }
 
 function current(dir) {
@@ -126,6 +144,64 @@ test("one writer: --force still replaces the caller's own writer", (t) => {
   assert.match(replaced.stdout, new RegExp(`superseded: ${firstId}`));
   assert.equal(JSON.parse(fs.readFileSync(resultFile(dir, firstId), "utf8")).verdict, "abandoned");
   assert.equal(fs.existsSync(resultFile(dir, secondId)), false);
+});
+
+test("one writer: eight concurrent starts leave exactly one writer", { timeout: 60000 }, async (t) => {
+  const dir = tempRepo(t, "ratchet-one-writer-", { name: "one-writer", private: true });
+  assert.equal(ratchet(dir, ["init"]).status, 0);
+
+  const results = await Promise.all(
+    Array.from({ length: 8 }, (_, index) =>
+      startAsync(dir, { goal: `race ${index}`, session: `race-${index}` }),
+    ),
+  );
+
+  const winners = results.filter((result) => result.status === 0);
+  assert.equal(
+    winners.length,
+    1,
+    results.map((result) => `${result.status}: ${result.stderr}`).join("\n---\n"),
+  );
+  const winnerId = winners[0].stdout.match(/^run:\s+(\S+)$/m)?.[1];
+  assert.ok(winnerId, winners[0].stdout);
+  for (const loser of results.filter((result) => result.status !== 0)) {
+    assert.match(loser.stderr, /already writing in this checkout/);
+    assert.match(loser.stderr, /git worktree add/);
+  }
+
+  assert.deepEqual(runIds(dir), [winnerId]);
+  assert.equal(current(dir), winnerId);
+  // A leaked lock would serialize or refuse the next start; it must be gone.
+  assert.equal(fs.existsSync(path.join(dir, ".ratchet", "state.lock")), false);
+});
+
+test("one writer: a prompt cannot create a writer beside a live one", (t) => {
+  const dir = tempRepo(t, "ratchet-one-writer-", { name: "one-writer", private: true });
+  assert.equal(ratchet(dir, ["init"]).status, 0);
+  startOk(dir, { goal: "live writer", session: "s-live" });
+  const id = current(dir);
+
+  const hook = ratchet(
+    dir,
+    ["hook"],
+    process.env,
+    JSON.stringify({
+      type: "prompt.submit",
+      harness: "test",
+      session_id: "s-prompt",
+      prompt: "write more",
+      cwd: dir,
+    }),
+  );
+  assert.equal(hook.status, 0, hook.stderr);
+  const decision = JSON.parse(hook.stdout);
+  assert.equal(decision.created, false);
+  assert.equal(decision.run, null);
+  assert.match(decision.context, new RegExp(`REFUSED: ${id} is already writing`));
+  assert.match(decision.context, /ratchet task bind --session s-prompt/);
+
+  assert.deepEqual(runIds(dir), [id]);
+  assert.equal(current(dir), id);
 });
 
 test("one writer: a user root keeps manual and session writers coexisting", (t) => {
