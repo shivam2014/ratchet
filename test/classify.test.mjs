@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { classifyBash } from "../lib/classify.mjs";
+import { segmentDetail } from "../lib/denial.mjs";
 
 test("classify: plain reads are not writes", () => {
   const r = classifyBash("cat src/a.ts | grep foo");
@@ -263,4 +264,17 @@ test("classify: provenance survives a nested classifier", () => {
   const r = classifyBash("echo ok && sh -c 'printf y > lib/a.ts'");
   assert.deepEqual(r.paths, ["lib/a.ts"]);
   assert.equal(r.pathSegments[0].segment, "sh -c 'printf y > lib/a.ts'");
+});
+
+test("classify: a nested write names the outer segment, not a sibling hard rule", () => {
+  const r = classifyBash("echo $(echo x > lib/a.ts); git reset --hard HEAD");
+  assert.equal(r.segment, "git reset --hard HEAD");
+  assert.deepEqual(r.pathSegments, [{ path: "lib/a.ts", segment: "echo x > lib/a.ts" }]);
+  assert.equal(segmentDetail(r, ["lib/a.ts"]), "segment: 1 of 2: echo $(echo x > lib/a.ts)");
+});
+
+test("classify: a path with no recorded origin only names a unique segment", () => {
+  const r = classifyBash("cat lib/a.ts && echo lib/a.ts");
+  assert.deepEqual(r.pathSegments, []);
+  assert.equal(segmentDetail(r, ["lib/a.ts"]), null);
 });

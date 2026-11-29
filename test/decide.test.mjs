@@ -456,6 +456,17 @@ test("decide: a compound denial blames the segment that wrote, not an earlier me
   assert.match(writeFirst.reason, /segment: 1 of 2: printf 'y' > lib\/a\.ts/);
 });
 
+test("decide: an approved hard rule does not steal the segment hint from a denied write", (t) => {
+  const { root, contract } = repo(t, { scope: ["src/**"] });
+  contract.approvals = [{ rule: "hard-reset", reason: "reset scratch tree", at: new Date().toISOString() }];
+  saveContract(root, contract);
+
+  const decision = decide(root, event("bash", { command: "echo $(echo x > lib/a.ts); git reset --hard HEAD" }));
+  assert.equal(decision.allow, false);
+  assert.equal(decision.reason.split("\n")[0], "lib/a.ts: denied");
+  assert.match(decision.reason, /segment: 1 of 2: echo \$\(echo x > lib\/a\.ts\)/);
+});
+
 test("decide: denials do not offer a route around the rule", (t) => {
   const { root } = repo(t, { scope: ["src/**"] });
   const scoped = decide(root, event("write", { path: "lib/a.ts" }));
