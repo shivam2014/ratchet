@@ -99,7 +99,10 @@ test("roots: a write in an ungated worktree does not fall back to home", (t) => 
   assert.equal(root, null);
 });
 
-test("roots: the OpenCode adapter does not call the guard for an ungated worktree", async (t) => {
+test("roots: the OpenCode adapter does not call the guard for an ungated worktree", {
+  // The stub is a POSIX shell script; cmd.exe cannot run it directly.
+  skip: process.platform === "win32" ? "the guard stub is a POSIX shell script" : false,
+}, async (t) => {
   const base = home(t);
   const wt = worktree(gitDir(path.join(base, "other")), path.join(base, "other-feature"));
   const marker = path.join(base, "calls.txt");
@@ -153,7 +156,14 @@ test("roots: ratchet init in a worktree inherits checks and stays local", (t) =>
   assert.match(init.stdout, /inherited: 1 check\(s\) from/);
 
   const config = JSON.parse(fs.readFileSync(path.join(wt, ".ratchet", "config.json"), "utf8"));
-  assert.equal(config.inheritedFrom, fs.realpathSync(main));
+  // Windows may report the same directory as an 8.3 short path or a long path.
+  // Compare the directory identity, not the spelling.
+  const sameDir = (a, b) => {
+    const left = fs.statSync(a);
+    const right = fs.statSync(b);
+    return left.ino === right.ino && left.dev === right.dev;
+  };
+  assert.ok(sameDir(config.inheritedFrom, main), config.inheritedFrom);
   assert.deepEqual(config.checks, [{ id: "check", cmd: "npm run check" }]);
   assert.equal(fs.existsSync(path.join(main, ".ratchet", "runs")), true);
   assert.equal(fs.existsSync(path.join(wt, ".ratchet", "runs")), true);
