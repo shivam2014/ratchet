@@ -304,3 +304,19 @@ test("one writer: a reader or deploy joins a writer across the manual boundary",
     if (!entry.first.session) assert.equal(current(dir), firstId, entry.label);
   }
 });
+
+test("one writer: a session mutation does not take the manual pointer", (t) => {
+  const dir = tempRepo(t, "ratchet-one-writer-", { name: "one-writer", private: true });
+  assert.equal(ratchet(dir, ["init"]).status, 0);
+  startOk(dir, { goal: "manual reader", role: "reviewer", extra: ["--read-only"] });
+  const manualId = current(dir);
+
+  startOk(dir, { goal: "session writer", session: "s-w" });
+  assert.equal(current(dir), manualId);
+
+  const rescope = ratchet(dir, [
+    "task", "rescope", "--session", "s-w", "--add", "lib/**", "--reason", "probe",
+  ]);
+  assert.equal(rescope.status, 0, rescope.stderr);
+  assert.equal(current(dir), manualId);
+});

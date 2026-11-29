@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { routePrompt } from "../lib/route.mjs";
-import { currentId, defaultConfig, loadConfig, saveConfig } from "../lib/contract.mjs";
+import { createContract, currentId, defaultConfig, loadConfig, saveConfig, saveContract } from "../lib/contract.mjs";
 
 const BIN = path.join(import.meta.dirname, "..", "bin", "ratchet.mjs");
 
@@ -218,6 +218,43 @@ test("route: an auto policy whose check cannot fail is refused", (t) => {
   const routed = routePrompt(root, prompt(root));
   assert.equal(routed.created, false);
   assert.match(routed.hint, /a check that cannot fail: "true"/);
+});
+
+test("route: a manual writer is not adopted past the deploy policy", (t) => {
+  const root = repo(t);
+  // The CLI's manual contract is current. A prompt from another session must
+  // not inherit it, or the deploy policy would never apply.
+  const manual = createContract(root, {
+    goal: "manual writer",
+    role: "coder",
+    scope: ["**"],
+    verify: [{ id: "check", cmd: 'node -e "process.exit(0)"' }],
+    maxFiles: 12,
+    maxWrites: 60,
+  });
+  saveContract(root, manual);
+  assert.equal(currentId(root), manual.id);
+
+  const config = loadConfig(root);
+  config.auto = { ...config.auto, role: "deploy" };
+  saveConfig(root, config);
+
+  const routed = routePrompt(root, prompt(root, "ship it", "s-2"));
+  assert.equal(routed.created, true);
+  assert.notEqual(routed.contract.id, manual.id);
+  assert.equal(routed.contract.role, "deploy");
+  assert.deepEqual(routed.contract.scope, []);
+
+  const write = run(root, ["hook"], JSON.stringify({
+    type: "tool.before",
+    harness: "test",
+    session_id: "s-2",
+    tool: "write",
+    input: { path: "src/foreign.ts" },
+    cwd: root,
+  }));
+  assert.equal(write.status, 2, write.stdout);
+  assert.match(write.stderr, /no write scope/);
 });
 
 test("route: a deploy auto policy with no check is refused without an attestation", (t) => {

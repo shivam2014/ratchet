@@ -459,6 +459,10 @@ test("e2e: ratchet hook drives the normalized lifecycle", () => {
     "--verify", 'node -e "process.exit(1)"',
   ]);
   assert.equal(start.status, 0, start.stderr);
+  // A session no longer adopts the CLI's manual contract implicitly: bind it,
+  // so the prompt gets the contract brief instead of the bind hint.
+  const bind = ratchet(dir, ["task", "bind", "--session", "s-1"]);
+  assert.equal(bind.status, 0, bind.stderr);
 
   const hook = (payload) => ratchet(dir, ["hook"], JSON.stringify(payload));
   const lifecycle = (type, extra = {}) => ({ type, harness: "test", session_id: "s-1", cwd: dir, ...extra });
@@ -897,4 +901,24 @@ test("e2e: a read-only research contract needs no checks", (t) => {
   const result = JSON.parse(fs.readFileSync(path.join(dir, ".ratchet", "runs", id, "result.json"), "utf8"));
   assert.equal(result.verdict, "done");
   assert.equal(result.checks.head, null);
+});
+
+test("done: a no-commit repo still compares the working tree", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ratchet-nohead-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  git(dir, ["init"]);
+  assert.equal(ratchet(dir, ["init"]).status, 0);
+  const start = ratchet(dir, [
+    "task", "start", "--role", "coder", "--goal", "no commit", "--scope", "src/**",
+    "--verify", 'node -e "process.exit(0)"',
+  ]);
+  assert.equal(start.status, 0, start.stderr);
+  assert.equal(ratchet(dir, ["check"]).status, 0);
+
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "src", "a.ts"), "export const a = 1;\n");
+
+  const done = ratchet(dir, ["done"]);
+  assert.equal(done.status, 1, done.stdout);
+  assert.match(done.stderr, /working tree changed after the check/);
 });

@@ -61,6 +61,9 @@ test("claude adapter: UserPromptSubmit injects the active contract brief", (t) =
   const dir = repo(t);
   assert.equal(ratchet(dir, ["init"]).status, 0);
   start(dir, "adapter task");
+  // A session no longer adopts the CLI's manual contract implicitly.
+  const bind = ratchet(dir, ["task", "bind", "--session", "session-1"]);
+  assert.equal(bind.status, 0, bind.stderr);
 
   const result = claude(dir, { hook_event_name: "UserPromptSubmit", prompt: "add the parser" });
   assert.equal(result.status, 0, result.stderr);

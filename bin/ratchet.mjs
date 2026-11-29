@@ -29,7 +29,6 @@ import {
   defaultConfig,
   detectChecks,
   eventsPath,
-  isSessionBound,
   isWriterContract,
   latestRun,
   liveRuns,
@@ -311,9 +310,10 @@ function contractForSession(root, sessionId) {
   if (sessionId) return loadRunForSession(root, sessionId);
   const current = loadRun(root);
   if (!current || runFinished(root, current.id)) return null;
-  // One live session-bound contract is unambiguous for an auto-routed task;
-  // two or more are not, and the caller must name the session.
-  if (isSessionBound(current)) {
+  // One live session-led contract is unambiguous for an auto-routed task;
+  // two or more are not, and the caller must name the session. A manual
+  // contract with bound workers is still the CLI's.
+  if (String(current.session_id ?? "").trim()) {
     const live = liveRuns(root);
     return live.length === 1 && live[0].id === current.id ? current : null;
   }
@@ -322,7 +322,7 @@ function contractForSession(root, sessionId) {
 
 function sessionBoundCurrent(root) {
   const current = loadRun(root);
-  return current && !runFinished(root, current.id) && isSessionBound(current) ? current : null;
+  return current && !runFinished(root, current.id) && String(current.session_id ?? "").trim() ? current : null;
 }
 
 function sessionBoundMessage(contract) {
@@ -712,7 +712,7 @@ function commandTaskEscalate(root, args, sessionId) {
   const amendment = { at: new Date().toISOString(), reason, from: current, to: next };
   contract.budgets = { ...(contract.budgets ?? {}), ...next };
   contract.budgetAmendments = [...(contract.budgetAmendments ?? []), amendment];
-  saveContract(root, contract);
+  saveContract(root, contract, { pointer: false });
 
   const parts = [];
   if (next.maxFiles !== current.maxFiles) parts.push(`files ${current.maxFiles} -> ${next.maxFiles}`);
@@ -759,7 +759,7 @@ function commandTaskRescope(root, args, sessionId) {
   const amendment = { at: new Date().toISOString(), reason, added, from, to };
   contract.scope = to;
   contract.scopeAmendments = [...(contract.scopeAmendments ?? []), amendment];
-  saveContract(root, contract);
+  saveContract(root, contract, { pointer: false });
 
   out(`RESCOPED  ${contract.id}`);
   out(`reason:   ${reason}`);
@@ -817,7 +817,7 @@ function startAdmission(root, { sessionId = null, userRoot = false, readOnly = f
   const live = liveRuns(root);
   const owned = sessionId
     ? live.filter((contract) => leadSession(contract) === sessionId)
-    : live.filter((contract) => !isSessionBound(contract));
+    : live.filter((contract) => !String(contract.session_id ?? "").trim());
   const workerFor = sessionId
     ? live.filter(
         (contract) =>
@@ -1094,7 +1094,7 @@ function commandTask(args) {
     // A session contract never takes the CLI fallback from a live manual
     // contract, at a user root or a repo root. The manual stays current; the
     // session resolves its own run by id.
-    const manualLive = fresh.live.some((run) => !isSessionBound(run));
+    const manualLive = fresh.live.some((run) => !String(run.session_id ?? "").trim());
     saveContract(root, contract, { pointer: !(sessionId && manualLive) });
     return { contract, superseded: fresh.owned.map((run) => run.id) };
   });
@@ -1584,8 +1584,10 @@ function treeDigest(root) {
  */
 function assertCheckCoverage(root, contract, checks) {
   const head = headCommit(root);
-  if (!head) return;
   const tree = treeDigest(root);
+  // A non-git root has neither a head nor a tree. Its record is the
+  // observation audit, as it was before head/tree tracking.
+  if (!head && tree === null) return;
   const attested = isAttestationReport(checks);
   const recordedHead = attested ? checks.attestation?.head : checks.head;
   const recordedTree = attested ? checks.attestation?.tree : checks.tree;
@@ -1593,15 +1595,17 @@ function assertCheckCoverage(root, contract, checks) {
   const rerun = attested
     ? 'Record the attestation again: ratchet check --attest --by <who> --reason "..."'
     : "Run: ratchet check";
-  if (!recordedHead || !recordedTree) {
+  if (!recordedTree || (head && !recordedHead)) {
     fail(
       [
-        `REFUSED: ${contract.id} has ${label} evidence from before head/tree tracking; it cannot certify HEAD ${shortHash(head)}.`,
+        head
+          ? `REFUSED: ${contract.id} has ${label} evidence from before head/tree tracking; it cannot certify HEAD ${shortHash(head)}.`
+          : `REFUSED: ${contract.id} has ${label} evidence from before tree tracking; it cannot certify this tree.`,
         rerun,
       ].join("\n"),
     );
   }
-  if (recordedHead !== head) {
+  if (head && recordedHead !== head) {
     fail(
       [
         `REFUSED: the last ${label} ran on ${shortHash(recordedHead)}, HEAD is ${shortHash(head)}.`,
@@ -2001,7 +2005,7 @@ function commandAmend(args) {
     };
     contract.requirementsHash = brief.hash;
     contract.requirementsAmendments = [...(contract.requirementsAmendments ?? []), amendment];
-    saveContract(root, contract);
+    saveContract(root, contract, { pointer: false });
     out(`AMENDED  ${contract.id}`);
     out(`  requirements: ${shortHash(amendment.from)} -> ${shortHash(amendment.to)}`);
     out(`lock: ${contract.requirementsAmendments.length} requirements amendment(s) recorded in the contract`);
@@ -2025,7 +2029,7 @@ function commandAmend(args) {
   contract.checksLock = lockCheckSurface(root, contract.verify);
   amendment.to = contract.checksLock.sha256 ?? null;
   contract.checkAmendments = [...(contract.checkAmendments ?? []), amendment];
-  saveContract(root, contract);
+  saveContract(root, contract, { pointer: false });
 
   out(`AMENDED  ${contract.id}`);
   for (const change of changes) out(`  ${change}`);
@@ -2085,7 +2089,7 @@ function commandApprove(args) {
   const approvals = contract.approvals ?? [];
   if (approvals.some((entry) => entry.rule === rule)) fail(`rule ${rule} is already approved for ${contract.id}`);
   contract.approvals = [...approvals, { rule, reason, at: new Date().toISOString() }];
-  saveContract(root, contract);
+  saveContract(root, contract, { pointer: false });
   out(`APPROVED  ${rule}`);
   out(`reason:    ${reason}`);
   out(`contract:  ${contract.id}`);
