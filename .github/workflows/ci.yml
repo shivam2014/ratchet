@@ -24,7 +24,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: node bin/ratchet.mjs check
+      # The Windows runner is slow enough that the full suite can pass 120 s.
+      # The gate timeout is for interactive use; CI gets room to finish.
+      - run: node bin/ratchet.mjs check --timeout 300000
       - run: npm run test:stress
       - run: node bin/ratchet.mjs audit
       - run: node scripts/check-diagrams.mjs
