@@ -3,7 +3,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   appendJsonl,
   ensureDir,
@@ -60,11 +60,21 @@ import { architectureCheck } from "../lib/architecture.mjs";
 import { APPROVABLE_RULES } from "../lib/classify.mjs";
 import { DELEGATE_RULE } from "../lib/delegate.mjs";
 import {
+  buildProfile,
   detectSandbox,
   quote as shellQuote,
   runSandboxed,
+  SEATBELT,
   summarizeSandboxEvidence,
 } from "../lib/sandbox.mjs";
+import {
+  audit as auditBrowser,
+  ensure as ensureBrowser,
+  probe as probeBrowser,
+  request as requestBrowser,
+  socketPath as browserSocketPath,
+  startServer as startBrowserServer,
+} from "../lib/browser.mjs";
 import { routePrompt, writerConflictHint, writerWorktreeHint } from "../lib/route.mjs";
 import { rootForEvent, repoBoundary, isUserRoot } from "../lib/roots.mjs";
 import { matchesAny } from "../lib/glob.mjs";
@@ -1845,6 +1855,20 @@ function commandDone(args) {
     }
   }
 
+  const browserState = auditBrowser(
+    process.env.RATCHET_BROWSER_HOME || process.env.HOME || process.env.USERPROFILE,
+  );
+  if (browserState.stale.length || browserState.unmanaged.length) {
+    fail(
+      [
+        "REFUSED: the browser railguard found work that outlived its owner.",
+        ...browserState.stale.slice(0, 5).map((lease) => `  stale lease ${lease.id} profile=${lease.profile}`),
+        ...browserState.unmanaged.slice(0, 5).map((browser) => `  unmanaged pid=${browser.pid} profile=${browser.profile}`),
+        "Run: ratchet browser reap --dry-run, then ratchet browser reap",
+      ].join("\n"),
+    );
+  }
+
   const result = resultFor(root, contract, checks, {
     verdict: "done",
     scopeAudit: { checkedAt: new Date().toISOString(), changed, outside },
@@ -2204,6 +2228,151 @@ function commandRun(args) {
   out(`verdict: ${verdict}`);
   out(`result:  ${path.join(dir, "result.json")}`);
   process.exit(commandStatus === 0 && checks.ok ? 0 : 1);
+}
+
+async function commandBrowser(args) {
+  const sub = args.positional[0] ?? "status";
+  const home = process.env.RATCHET_BROWSER_HOME || process.env.HOME || process.env.USERPROFILE;
+  const socket = browserSocketPath(home);
+
+  if (sub === "status") {
+    const result = await requestBrowser(socket, { op: "status" });
+    if (args.has("json")) out(JSON.stringify({ socket, ...result }));
+    else if (result.ok) out(`browser: ready pid=${result.pid} leases=${result.leases?.length ?? 0}`);
+    else out(`browser: absent (${result.reason ?? "unknown"})`);
+    return;
+  }
+  if (sub === "start") {
+    const result = await ensureBrowser(home);
+    if (args.has("json")) out(JSON.stringify(result));
+    else if (result.ok) out(`browser: ready pid=${result.pid}${result.started ? " (started)" : ""}`);
+    else fail(`browser: ${result.reason ?? "start failed"}`);
+    return;
+  }
+  if (sub === "stop") {
+    const result = await requestBrowser(socket, { op: "shutdown" });
+    if (args.has("json")) out(JSON.stringify(result));
+    else if (result.ok) out("browser: stopped");
+    else out(`browser: ${result.reason ?? "not running"}`);
+    return;
+  }
+  if (sub === "serve") {
+    try {
+      await startBrowserServer(home);
+    } catch (error) {
+      fail(`browser: ${error.message}`);
+    }
+    return;
+  }
+  if (sub === "acquire") {
+    const ensured = await ensureBrowser(home);
+    if (!ensured.ok) fail(`browser: ${ensured.reason ?? "start failed"}`);
+    const ownerPid = Number(args.one("owner-pid", String(process.ppid)));
+    const result = await requestBrowser(socket, {
+      op: "lease",
+      ownerPid,
+      purpose: args.one("purpose", ""),
+      ttlMs: Number(args.one("ttl-ms", 0)) || undefined,
+    }, { timeoutMs: 30000 });
+    if (!result.ok) fail(`browser: ${result.reason ?? "lease failed"}`);
+    if (args.has("json")) out(JSON.stringify(result.lease));
+    else {
+      out(`lease: ${result.lease.id}`);
+      out(`browser: ${result.lease.cdpUrl}`);
+      out(`profile: ${result.lease.profile}`);
+    }
+    return;
+  }
+  if (sub === "release") {
+    const id = args.positional[1];
+    if (!id) fail("browser release needs a lease id");
+    const result = await requestBrowser(socket, { op: "release", id }, { timeoutMs: 30000 });
+    if (!result.ok) fail(`browser: ${result.reason ?? "release failed"}`);
+    if (args.has("json")) out(JSON.stringify(result.reaped ?? result));
+    else out("browser: released");
+    return;
+  }
+  if (sub === "reap") {
+    const result = await requestBrowser(socket, { op: "reap", dryRun: args.has("dry-run") }, { timeoutMs: 30000 });
+    if (!result.ok) {
+      out(`browser: ${result.reason ?? "not running"}`);
+      return;
+    }
+    if (args.has("json")) out(JSON.stringify(result.reaped ?? []));
+    else if (!result.reaped?.length) out("browser: nothing to reap");
+    else for (const item of result.reaped) {
+      out(`browser: ${item.reason} ${item.id}${item.profileDeleted === false ? " (profile kept)" : ""}`);
+    }
+    return;
+  }
+  if (sub === "audit") {
+    const result = auditBrowser(home);
+    if (args.has("json")) out(JSON.stringify(result));
+    else if (!result.active.length && !result.stale.length && !result.unmanaged.length) out("browser: clean");
+    else {
+      for (const item of result.active) out(`browser: active lease ${item.id} profile=${item.profile}`);
+      for (const item of result.stale) out(`browser: stale lease ${item.id} profile=${item.profile}`);
+      for (const item of result.unmanaged) out(`browser: unmanaged pid=${item.pid} profile=${item.profile}`);
+    }
+    return;
+  }
+  if (sub === "run") {
+    const command = args.positional.slice(1);
+    if (command[0] === "--") command.shift();
+    if (!command.length) fail("browser run needs a command: ratchet browser run -- <command...>");
+    const ensured = await ensureBrowser(home);
+    if (!ensured.ok) fail(`browser: ${ensured.reason ?? "start failed"}`);
+    const result = await requestBrowser(socket, {
+      op: "lease",
+      ownerPid: process.pid,
+      purpose: args.one("purpose", ""),
+    }, { timeoutMs: 30000 });
+    if (!result.ok) fail(`browser: ${result.reason ?? "lease failed"}`);
+    const lease = result.lease;
+    let argv = command;
+    let shell = process.platform === "win32";
+    if (process.platform === "darwin" && fs.existsSync(SEATBELT)) {
+      try {
+        const root = findRoot(process.cwd());
+        const profile = buildProfile(root, loadRun(root), { home });
+        argv = [SEATBELT, "-p", profile, ...command];
+        shell = false;
+      } catch {
+        // Keep the command runnable; the close audit still catches a browser.
+      }
+    }
+    const child = spawn(argv[0], argv.slice(1), {
+      stdio: "inherit",
+      shell,
+      env: {
+        ...process.env,
+        BROWSER_CDP_URL: lease.cdpUrl,
+        BROWSER_LEASE_ID: lease.id,
+        BROWSER_PROFILE: lease.profile,
+        RATCHET_BROWSER: "1",
+      },
+    });
+    const heartbeat = setInterval(() => {
+      void requestBrowser(socket, { op: "heartbeat", id: lease.id }).catch(() => {});
+    }, 15000);
+    const finish = async (code) => {
+      clearInterval(heartbeat);
+      await requestBrowser(socket, { op: "release", id: lease.id }, { timeoutMs: 30000 });
+      process.exit(code ?? 1);
+    };
+    child.on("exit", (code, signal) => { void finish(signal ? 1 : code); });
+    child.on("error", (error) => {
+      process.stderr.write(`browser: ${error.message}\n`);
+      void finish(1);
+    });
+    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+      process.once(signal, () => {
+        try { child.kill(signal); } catch { /* already gone */ }
+      });
+    }
+    return;
+  }
+  fail(`unknown browser command: ${sub}`);
 }
 
 /**
@@ -3965,6 +4134,33 @@ const COMMAND_HELP = {
     examples: ['ratchet sandbox -- npm test'],
     notes: ["Uses seatbelt on macOS and bubblewrap on Linux; native Windows has no backend."],
   },
+  browser: {
+    summary: "Lease a headless browser from the local supervisor, or inspect it.",
+    usage: "ratchet browser <status|start|stop|serve|acquire|release|run|reap> [--json]",
+    flags: [
+      ["status", "report the supervisor and its leases; starts nothing"],
+      ["start", "start the supervisor if it is absent"],
+      ["stop", "stop the supervisor and release its leases"],
+      ["serve", "run the supervisor in the foreground"],
+      ["acquire", "create a lease and print its debugging address"],
+      ["release <id>", "release one lease and remove its temporary profile"],
+      ["run -- <command>", "lease a browser, run one command with its address, then release"],
+      ["reap [--dry-run]", "close leases whose owner is gone or whose deadline passed"],
+      ["--purpose \"...\"", "label the lease"],
+      ["--owner-pid N", "process that owns an acquired lease (default: the caller's parent)"],
+      ["--ttl-ms N", "lease lifetime before the grace period"],
+      ["--json", "machine-readable output"],
+    ],
+    examples: [
+      "ratchet browser run -- node scripts/render.mjs",
+      "ratchet browser acquire --purpose \"layout test\"",
+      "ratchet browser status --json",
+    ],
+    notes: [
+      "The supervisor listens on a local socket under the user home; it never writes to the repository.",
+      "It only kills and deletes browsers it created. Profiles outside its own root are report-only.",
+    ],
+  },
   check: {
     summary: "Run the contract's verification commands, or record an attestation, and save evidence.",
     usage:
@@ -4172,6 +4368,7 @@ usage:
   ratchet hook                                # normalized lifecycle event on stdin
   ratchet hook pre-commit                     # staged paths vs contract scope, then verify
   ratchet run [--goal "..."] [--scope "src/**"] [--verify "npm test"] [--require-clean] -- <command...>
+  ratchet browser status|start|stop|serve|acquire|release|run|reap [--json]  # local browser lease supervisor
   ratchet check [--session <id>] [--timeout 120000]
   ratchet check --attest --by <who> --reason "..." [--session <id>]
   ratchet done [--session <id>]
@@ -4282,6 +4479,9 @@ switch (cmd) {
     break;
   case "sandbox":
     commandSandbox(args);
+    break;
+  case "browser":
+    await commandBrowser(args);
     break;
   case "check":
     commandCheck(args);
