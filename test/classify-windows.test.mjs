@@ -272,7 +272,7 @@ test("windows: relative paths are reported for win32", () => {
 });
 
 test("windows: hard rules are not approvable", () => {
-  assert.deepEqual([...APPROVABLE_RULES].sort(), ["force-push", "git-clean", "hard-reset"]);
+  assert.deepEqual([...APPROVABLE_RULES].sort(), ["force-push", "git-clean", "guard-install", "hard-reset"]);
 });
 
 test("windows: destructive system commands are hard denies", () => {

@@ -33,6 +33,15 @@ function ratchet(dir, args) {
   return spawnSync(process.execPath, [BIN, ...args], { cwd: dir, encoding: "utf8" });
 }
 
+/** Record an observed write, the way the adapter does for an edit tool. */
+function guardWrite(dir, p) {
+  return spawnSync(process.execPath, [BIN, "guard"], {
+    cwd: dir,
+    encoding: "utf8",
+    input: JSON.stringify({ harness: "test", tool: "write", input: { path: p }, cwd: dir }),
+  });
+}
+
 function start(dir, extra = []) {
   return ratchet(dir, [
     "task", "start",
@@ -61,6 +70,7 @@ test("clean-cli: check and done refuse while tracked files are modified", (t) =>
   assert.equal(start(dir, ["--require-clean"]).status, 0);
 
   fs.writeFileSync(path.join(dir, "tracked.txt"), "work\n");
+  assert.equal(guardWrite(dir, "tracked.txt").status, 0);
   const check = ratchet(dir, ["check"]);
   assert.equal(check.status, 1);
   assert.match(check.stderr, /requires a clean tree/);

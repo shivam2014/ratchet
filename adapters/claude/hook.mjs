@@ -15,6 +15,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 
 const BIN = path.join(import.meta.dirname, "..", "..", "bin", "ratchet.mjs");
+const DELEGATE_TOOLS = new Set(["task", "delegate_task"]);
 
 function findRatchetRoot(start) {
   let dir = path.resolve(start || process.cwd());
@@ -59,9 +60,12 @@ const EVENTS = {
   },
   PreToolUse(raw, base) {
     if (typeof raw.tool_name !== "string" || !raw.tool_name) return null;
+    // `Task` is Claude's delegate call. Its prompt is the brief, and the child
+    // does not exist yet, so the guard decides on the brief.
+    const delegate = DELEGATE_TOOLS.has(raw.tool_name.toLowerCase());
     return {
       ...base,
-      type: "tool.before",
+      type: delegate ? "delegate.before" : "tool.before",
       tool: raw.tool_name,
       input: asObject(raw.tool_input),
     };

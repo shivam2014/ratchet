@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { classifyBash } from "../lib/classify.mjs";
+import { segmentDetail } from "../lib/denial.mjs";
 
 test("classify: plain reads are not writes", () => {
   const r = classifyBash("cat src/a.ts | grep foo");
@@ -152,7 +153,11 @@ test("classify: hard deny wins", () => {
   assert.equal(classifyBash("rm -rf ~").hardDeny, true);
   assert.equal(classifyBash("rm -rf /tmp/scratch").hardDeny, false);
   assert.equal(classifyBash("git push --force origin main").hardDeny, true);
-  assert.equal(classifyBash("git push --force-with-lease origin main").hardDeny, false);
+  assert.equal(classifyBash("git push --force-with-lease origin main").hardDeny, true);
+  assert.equal(classifyBash("git push --force-with-lease=main:base origin main").hardDeny, true);
+  assert.equal(classifyBash("git push --force-if-includes origin main").hardDeny, true);
+  assert.equal(classifyBash("git push origin +main").hardDeny, true);
+  assert.equal(classifyBash("git push origin main").hardDeny, false);
   assert.equal(classifyBash("git reset --hard HEAD~1").hardDeny, true);
 });
 
@@ -186,10 +191,20 @@ test("classify: hard rules still catch the real commands", () => {
   assert.equal(withDir.hardDeny, true);
 
   const lease = classifyBash("git push --force-with-lease origin main");
-  assert.equal(lease.hardDeny, false);
+  assert.equal(lease.hardDeny, true);
+  assert.equal(lease.hardRule, "force-push");
 
   const shell = classifyBash("sh -c 'git push --force origin main'");
   assert.equal(shell.hardDeny, true);
+});
+
+test("classify: reading the hooks path is not an override", () => {
+  assert.equal(classifyBash("git config --get core.hooksPath").hardDeny, false);
+  assert.equal(classifyBash("git config --get-all core.hooksPath").hardDeny, false);
+  assert.equal(classifyBash("git config --get-regexp '^core\\.hooksPath$'").hardDeny, false);
+  assert.equal(classifyBash("git config --list --show-origin").hardDeny, false);
+  assert.equal(classifyBash("git config core.hooksPath .githooks").hardDeny, true);
+  assert.equal(classifyBash("git config --unset core.hooksPath").hardDeny, true);
 });
 
 test("classify: command substitution is parsed, not blanket-denied", () => {
@@ -216,4 +231,50 @@ test("classify: task start is only guarded when forced", () => {
   assert.equal(classifyBash("ratchet disable --reason x").hardDeny, true);
   assert.equal(classifyBash("ratchet install --help").hardDeny, false);
   assert.equal(classifyBash("ratchet install --harness opencode --user").hardDeny, true);
+});
+
+test("classify: a compound line names the segment that tripped a hard rule", () => {
+  const r = classifyBash("echo ok && git push --force origin main && echo done");
+  assert.equal(r.hardDeny, true);
+  assert.equal(r.hardRule, "force-push");
+  assert.equal(r.segment, "git push --force origin main");
+  assert.deepEqual(r.segments, ["echo ok", "git push --force origin main", "echo done"]);
+});
+
+test("classify: a wrapped hard rule names the inner command", () => {
+  const r = classifyBash("printf ok && sh -c 'git push --force origin main'");
+  assert.equal(r.hardDeny, true);
+  assert.equal(r.segment, "git push --force origin main");
+});
+
+test("classify: every shell piece is available for a denial", () => {
+  const r = classifyBash("printf 'x' > src/a.ts && printf 'y' > lib/b.ts");
+  assert.deepEqual(r.segments, ["printf 'x' > src/a.ts", "printf 'y' > lib/b.ts"]);
+  assert.deepEqual(r.paths, ["src/a.ts", "lib/b.ts"]);
+});
+
+test("classify: a path names the segment that wrote it, not an earlier mention", () => {
+  const r = classifyBash("echo lib/a.ts && printf 'y' > lib/a.ts");
+  assert.deepEqual(r.paths, ["lib/a.ts"]);
+  const origin = r.pathSegments.find((entry) => entry.path === "lib/a.ts");
+  assert.equal(origin.segment, "printf 'y' > lib/a.ts");
+});
+
+test("classify: provenance survives a nested classifier", () => {
+  const r = classifyBash("echo ok && sh -c 'printf y > lib/a.ts'");
+  assert.deepEqual(r.paths, ["lib/a.ts"]);
+  assert.equal(r.pathSegments[0].segment, "sh -c 'printf y > lib/a.ts'");
+});
+
+test("classify: a nested write names the outer segment, not a sibling hard rule", () => {
+  const r = classifyBash("echo $(echo x > lib/a.ts); git reset --hard HEAD");
+  assert.equal(r.segment, "git reset --hard HEAD");
+  assert.deepEqual(r.pathSegments, [{ path: "lib/a.ts", segment: "echo x > lib/a.ts" }]);
+  assert.equal(segmentDetail(r, ["lib/a.ts"]), "segment: 1 of 2: echo $(echo x > lib/a.ts)");
+});
+
+test("classify: a path with no recorded origin only names a unique segment", () => {
+  const r = classifyBash("cat lib/a.ts && echo lib/a.ts");
+  assert.deepEqual(r.pathSegments, []);
+  assert.equal(segmentDetail(r, ["lib/a.ts"]), null);
 });
