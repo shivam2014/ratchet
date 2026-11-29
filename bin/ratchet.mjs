@@ -59,7 +59,12 @@ import { ciStatus, commitForRun } from "../lib/ci.mjs";
 import { architectureCheck } from "../lib/architecture.mjs";
 import { APPROVABLE_RULES } from "../lib/classify.mjs";
 import { DELEGATE_RULE } from "../lib/delegate.mjs";
-import { detectSandbox, quote as shellQuote, runSandboxed } from "../lib/sandbox.mjs";
+import {
+  detectSandbox,
+  quote as shellQuote,
+  runSandboxed,
+  summarizeSandboxEvidence,
+} from "../lib/sandbox.mjs";
 import { routePrompt, writerConflictHint, writerWorktreeHint } from "../lib/route.mjs";
 import { rootForEvent, repoBoundary, isUserRoot } from "../lib/roots.mjs";
 import { matchesAny } from "../lib/glob.mjs";
@@ -93,7 +98,7 @@ import { codexHome, findRatchetHooks, hookTrustHash, readTrustHash } from "../li
 const BOOLEAN = new Set([
   "force", "read-only", "json", "check", "install", "all", "help", "version",
   "user", "project", "yes", "dry-run", "global", "pstack", "bend", "require-clean",
-  "require-brief", "brief", "init", "apply", "overwrite",
+  "require-brief", "brief", "init", "apply", "overwrite", "attest",
 ]);
 
 
@@ -182,6 +187,29 @@ function shortHash(hash) {
 
 /** Resolve the verify commands for a new task contract. */
 function taskVerify(args, config) {
+  if (args.has("attest")) {
+    if (args.one("verify") === true || args.all("verify").length) {
+      fail(
+        [
+          "REFUSED: an attested contract runs no verify command.",
+          "Remove --verify, or start without --attest to run a command.",
+          "An attestation records who reviewed the work; it never stands in for a command that can fail.",
+        ].join("\n"),
+      );
+    }
+    if (args.has("bend")) {
+      fail(
+        [
+          "REFUSED: --bend needs a runnable proof command.",
+          "An attested contract runs no commands, so it cannot satisfy the Bend gate.",
+        ].join("\n"),
+      );
+    }
+    // The declaration names the check. Configured checks are defaults for a
+    // command-backed contract; an attestation is a deliberate alternative for
+    // work a command cannot judge (a document, a design review).
+    return [];
+  }
   if (args.one("verify") === true) {
     fail(
       '--verify needs a command. Example: ratchet task start --role coder --goal "..." --scope "src/**" --verify "npm test"',
@@ -216,6 +244,8 @@ function verifyRefusal(problem, { command, readOnly = null }) {
     "A non-read-only contract must run at least one command that can fail.",
     `Pass one: ${command}`,
     "or add checks to .ratchet/config.json (ratchet init detects them).",
+    "If no command can judge this work (a document, a design review), declare an attested check instead:",
+    "  ratchet task start --attest --role coder --goal \"...\" --scope \"docs/**\"",
     ...(readOnly ? [readOnly] : []),
   ].join("\n");
 }
@@ -877,6 +907,7 @@ function commandTask(args) {
     out(`remaining: ${budget.remaining}`);
     out(`last:      ${lastWriteLine(root, contract.id)}`);
     out(`checks:    ${checksText(checks)}`);
+    out(`sandbox:   ${sandboxStatusText(root, contract)}`);
     renderLive(root, live, userRoot);
     renderStranded(root, stranded);
     return;
@@ -909,8 +940,18 @@ function commandTask(args) {
 
   const role = String(args.one("role", "coder"));
   const isDeploy = role === "deploy";
+  const attestation = args.has("attest");
   if (isDeploy && args.all("scope").length) {
     fail("--role deploy takes no --scope: a deploy pushes commits and cannot edit files.");
+  }
+  if (isDeploy && attestation) {
+    fail(
+      [
+        "REFUSED: a deploy contract needs a runnable check for the deployed commit.",
+        "An attestation cannot prove a push reached CI; use a real command such as:",
+        '  ratchet task start --role deploy --goal "ship main" --verify "gh run watch <run-id> --exit-status"',
+      ].join("\n"),
+    );
   }
   // A deploy pushes commits, so it may only start from a clean tree. The same
   // requirement refuses "deploy the working tree" before a push can try it.
@@ -931,7 +972,9 @@ function commandTask(args) {
   // A contract without a check that can fail certifies nothing, and a required
   // brief must exist and be complete before its hash can be locked.
   const verify = taskVerify(args, config);
-  if (!readOnly) {
+  // An attested contract is the declared alternative to a command. It still
+  // cannot carry a command: that rule is enforced again at check time.
+  if (!readOnly && !attestation) {
     const problem = verifyProblem(verify);
     if (problem) {
       fail(
@@ -1053,6 +1096,7 @@ function commandTask(args) {
       verify,
       checkSurface,
     });
+    if (attestation) contract.attestation = true;
     if (sessionId) contract.session_id = sessionId;
     // A session contract at a user root must not take the CLI fallback from a
     // live manual contract. The manual stays current; the session resolves its
@@ -1075,7 +1119,13 @@ function commandTask(args) {
   if (contract.gates?.length) out(`gates:   ${contract.gates.map((g) => g.artifact).join(", ")}`);
   if (contract.requireClean) out("clean:   required (tracked changes must be committed)");
   if (contract.requireBrief) out(`brief:   ${BRIEF_FILE} (${shortHash(contract.requirementsHash)})`);
-  out(`verify:  ${contract.verify.map((v) => v.cmd).join(" && ") || "(none)"}`);
+  out(
+    `verify:  ${
+      contract.attestation
+        ? 'attestation (no command; record with: ratchet check --attest --by <who> --reason "...")'
+        : contract.verify.map((v) => v.cmd).join(" && ") || "(none)"
+    }`,
+  );
   const nowLive = liveRuns(root);
   if (nowLive.length > 1) {
     out("");
@@ -1335,14 +1385,38 @@ function commandHook(args) {
   }
 }
 
+function printArchitecture(architecture) {
+  if (!architecture) return;
+  out(`ARCH  ${architecture.files} file(s), ${architecture.violations.length} violation(s)`);
+  for (const violation of architecture.violations) {
+    out(`FAIL  ${violation.rule}  ${violation.from} -> ${violation.to}  (${violation.reason})`);
+  }
+  if (!architecture.ok) {
+    out(
+      "next: fix the import, or update architecture rules in .ratchet/config.json; then run: ratchet check",
+    );
+  }
+}
+
 function commandCheck(args) {
   const root = findRoot(process.cwd());
   const config = requireConfig(root);
   const sessionId = flagValue(args, "session");
+  const attestRequested = args.has("attest");
+  const by = flagValue(args, "by");
+  const why = flagValue(args, "reason");
   const contract = contractForSession(root, sessionId);
   if (!contract && !sessionId) {
     const current = sessionBoundCurrent(root);
     if (current) fail(sessionBoundMessage(current));
+  }
+  if (!attestRequested && (by || why)) {
+    fail(
+      [
+        "REFUSED: --by and --reason belong to an attested check.",
+        "Add --attest, or run this contract's commands with plain: ratchet check",
+      ].join("\n"),
+    );
   }
   if (contract) {
     const dirty = cleanViolation(root, contract);
@@ -1353,6 +1427,84 @@ function commandCheck(args) {
     const changes = diffCheckSurface(contract.checksLock, computeCheckSurface(root, contract.verify));
     if (changes.length) fail(`check surface changed: ${changes.join(", ")}. If the change is intended, run: ratchet amend --reason "..."`);
   }
+
+  if (attestRequested) {
+    if (!contract) {
+      fail(
+        [
+          "REFUSED: an attestation belongs to a task contract.",
+          'Start one first: ratchet task start --attest --role coder --goal "..." --scope "docs/**"',
+        ].join("\n"),
+      );
+    }
+    if (!contract.attestation) {
+      const commandBacked = (contract.verify ?? []).length > 0;
+      fail(
+        [
+          `REFUSED: ${contract.id} did not declare an attested check.`,
+          commandBacked
+            ? "It is command-backed; an attestation cannot replace a runnable check. Run: ratchet check"
+            : "Attestation is a contract-level declaration; start the contract with --attest.",
+          "The command must still run. Attestation is only for a contract that declared it at task start.",
+        ].join("\n"),
+      );
+    }
+    if ((contract.verify ?? []).length) {
+      fail(
+        [
+          `REFUSED: ${contract.id} carries ${contract.verify.length} verify command(s).`,
+          "A command that could fail must still be run; an attestation cannot stand in for it.",
+          "Run: ratchet check",
+        ].join("\n"),
+      );
+    }
+    if (!by) {
+      fail('REFUSED: --attest needs --by <who>. Example: ratchet check --attest --by "Ada" --reason "reviewed the design"');
+    }
+    if (!why) {
+      fail('REFUSED: --attest needs --reason "...". Say what was reviewed and why no command can judge it.');
+    }
+
+    const at = new Date().toISOString();
+    const head = headCommit(root);
+    const architecture = config.architecture ? architectureCheck(root, config) : null;
+    printArchitecture(architecture);
+    const report = {
+      ok: architecture?.ok ?? true,
+      kind: "attestation",
+      empty: true,
+      ranAt: at,
+      // An attestation names its head in its own record. It never fills the
+      // command check's HEAD proof, so it cannot authorize a push.
+      head: null,
+      results: [],
+      attestation: {
+        by,
+        reason: why,
+        at,
+        head,
+        session: sessionId ?? contract.session_id ?? null,
+      },
+    };
+    saveChecks(root, contract.id, report);
+    out(`${report.ok ? "ATTESTED" : "ATTEST FAILED"}  ${contract.id}`);
+    out(`by:       ${by}`);
+    out(`head:     ${head ?? "(no git head)"}`);
+    out(`reason:   ${why}`);
+    out("note:     this is an attestation, not a command result; no verify command ran");
+    if (!report.ok) out("next:     fix the architecture boundary, then re-record: ratchet check --attest ...");
+    process.exit(report.ok ? 0 : 1);
+  }
+
+  if (contract?.attestation) {
+    fail(
+      [
+        `REFUSED: ${contract.id} checks by attestation, so no command runs.`,
+        'Record the attestation: ratchet check --attest --by <who> --reason "..."',
+      ].join("\n"),
+    );
+  }
+
   const checks = contract?.verify.length ? contract.verify : config.checks ?? [];
   if (!checks.length) fail("No checks configured. Add them to .ratchet/config.json or pass --verify at task start.");
   const report = runChecks(root, checks, { timeoutMs: Number(args.one("timeout", 120000)) });
@@ -1375,17 +1527,7 @@ function commandCheck(args) {
   // Boundary check, after the repo's own commands. A config without
   // `architecture` is a no-op, so existing repos see no change.
   const architecture = config.architecture ? architectureCheck(root, config) : null;
-  if (architecture) {
-    out(`ARCH  ${architecture.files} file(s), ${architecture.violations.length} violation(s)`);
-    for (const violation of architecture.violations) {
-      out(`FAIL  ${violation.rule}  ${violation.from} -> ${violation.to}  (${violation.reason})`);
-    }
-    if (!architecture.ok) {
-      out(
-        "next: fix the import, or update architecture rules in .ratchet/config.json; then run: ratchet check",
-      );
-    }
-  }
+  printArchitecture(architecture);
   process.exit(report.ok && (architecture?.ok ?? true) ? 0 : 1);
 }
 
@@ -1432,7 +1574,10 @@ function resultFor(root, contract, checks, extra = {}) {
           ok: checks.ok,
           ranAt: checks.ranAt,
           empty: Boolean(checks.empty),
-          results: checks.results.map((r) => ({ id: r.id, status: r.status, durationMs: r.durationMs })),
+          ...(isAttestationReport(checks)
+            ? { kind: "attestation", attestation: checks.attestation }
+            : {}),
+          results: (checks.results ?? []).map((r) => ({ id: r.id, status: r.status, durationMs: r.durationMs })),
         }
       : null,
     git: gitFacts(root),
@@ -1477,7 +1622,53 @@ function commandDone(args) {
   const readOnlyResearch = contract.readOnly && !(contract.verify ?? []).length;
   const checks = storedChecks ?? (readOnlyResearch ? { ok: true, empty: true, ranAt: null, results: [] } : null);
   if (!checks) fail("REFUSED: no check evidence. Run: ratchet check");
-  if (!checks.ok) fail("REFUSED: the last check run failed. Fix it, then run: ratchet check");
+  const attested = isAttestationReport(checks);
+  if (!checks.ok) {
+    fail(
+      attested
+        ? "REFUSED: the attested check failed its boundary check. Fix it, then run: ratchet check --attest --by <who> --reason \"...\""
+        : "REFUSED: the last check run failed. Fix it, then run: ratchet check",
+    );
+  }
+  if (attested) {
+    // An attestation closes only the contract that declared it, and only when
+    // no command exists to run. It can never close a command-backed contract.
+    if (!contract.attestation) {
+      const commandBacked = (contract.verify ?? []).length > 0;
+      fail(
+        [
+          `REFUSED: ${contract.id} did not declare an attested check.`,
+          commandBacked
+            ? "It is command-backed; an attestation cannot close it. Run: ratchet check"
+            : "An attestation cannot close a contract that did not declare one.",
+        ].join("\n"),
+      );
+    }
+    if ((contract.verify ?? []).length) {
+      fail(
+        [
+          `REFUSED: ${contract.id} carries ${contract.verify.length} verify command(s).`,
+          "A runnable command must still run; an attestation cannot stand in for it.",
+          "Run: ratchet check",
+        ].join("\n"),
+      );
+    }
+    if (!checks.attestation?.by || !checks.attestation?.reason) {
+      fail(
+        [
+          "REFUSED: the attestation is missing who or why.",
+          'Record it again: ratchet check --attest --by <who> --reason "..."',
+        ].join("\n"),
+      );
+    }
+  } else if (contract.attestation) {
+    fail(
+      [
+        `REFUSED: ${contract.id} declares an attested check; no command result can close it.`,
+        'Record the attestation: ratchet check --attest --by <who> --reason "..."',
+      ].join("\n"),
+    );
+  }
 
   // Git is the authority for what changed. A shell write the classifier never
   // saw, or one hidden inside an interpreter, still has to land in scope.
@@ -1600,16 +1791,23 @@ function commandDone(args) {
   out(`root:    ${contract.root ?? root}`);
   out(`scope:   ${(contract.scope ?? []).join(", ") || "(none)"}`);
   out(`files: ${result.counts.files}  writes: ${result.counts.writes}`);
-  out(`verify:  ${(contract.verify ?? []).map((v) => v.cmd).join(" && ") || "(none)"}`);
-  out(
-    `checks: ${
-      result.checks.results.length
-        ? result.checks.results
-            .map((r) => `${r.id}=${r.status === 0 ? "pass" : "fail"} (exit ${r.status})`)
-            .join(" ")
-        : "none (read-only)"
-    }`,
-  );
+  out(`verify:  ${verifyText(contract)}`);
+  if (result.checks.attestation) {
+    out(`checks:  none (attestation by ${result.checks.attestation.by}, not a command run)`);
+    out(
+      `attested: ${result.checks.attestation.head ?? "(no git head)"}  ${result.checks.attestation.reason}`,
+    );
+  } else {
+    out(
+      `checks: ${
+        result.checks.results.length
+          ? result.checks.results
+              .map((r) => `${r.id}=${r.status === 0 ? "pass" : "fail"} (exit ${r.status})`)
+              .join(" ")
+          : "none (read-only)"
+      }`,
+    );
+  }
   if (amendments.length) out(`amended: ${amendments.map((a) => a.reason).join("; ")}`);
   if (budgetAmendments.length) {
     out(`budgets amended: ${budgetAmendments.map((a) => a.reason).join("; ")}`);
@@ -2430,7 +2628,13 @@ function lastWriteLine(root, id) {
 
 /** The command `ratchet check` will run for this contract. */
 function verifyText(contract) {
+  if (contract?.attestation) return "(none: attested check)";
   return (contract.verify ?? []).map((entry) => entry.cmd).join(" && ") || "(none)";
+}
+
+/** An attestation record is a different kind of evidence from a command result. */
+function isAttestationReport(checks) {
+  return Boolean(checks && (checks.kind === "attestation" || checks.attestation));
 }
 
 /** Used and remaining budget in one place so both status views agree. */
@@ -2443,7 +2647,43 @@ function budgetFacts(contract, state) {
 }
 
 function checksText(checks) {
-  return checks ? `${checks.ok ? "pass" : "fail"} (${checks.ranAt})` : "not run";
+  if (!checks) return "not run";
+  if (isAttestationReport(checks)) {
+    return `attested by ${checks.attestation?.by ?? "unknown"} (not a command run; ${checks.ranAt})`;
+  }
+  return `${checks.ok ? "pass" : "fail"} (${checks.ranAt})`;
+}
+
+/**
+ * The fence line for status. The state comes from recorded decisions, not from
+ * a backend probe: a machine that has sandbox-exec has not thereby fenced
+ * anything. Availability only explains a state that has no action behind it.
+ */
+function sandboxStatusText(root, contract) {
+  const detected = detectSandbox();
+  const enabled = loadConfig(root)?.sandbox?.enabled === true;
+  const events = contract ? readJsonl(eventsPath(root, contract.id)) : [];
+  const summary = summarizeSandboxEvidence(events);
+  const available = detected.backend
+    ? `${detected.backend} available`
+    : `no backend (${detected.reason})`;
+
+  // Recorded action wins over the current config: a run that was fenced stays
+  // fenced on the record even if the config changed afterwards.
+  if (summary.state === "on") {
+    const advisory = summary.advisory ? `; ${summary.advisory} bash call(s) advisory` : "";
+    return `on (${summary.mechanism ?? "write fence"} fenced ${summary.fenced} bash call(s)${advisory})`;
+  }
+  if (!enabled) return "off (write fence disabled in .ratchet/config.json)";
+  if (summary.state === "off") {
+    if (summary.advisory) {
+      const backend = summary.backend ? `${summary.backend} was available` : "no backend was recorded";
+      return `off (${summary.advisory} bash call(s) recorded without the fence; ${backend})`;
+    }
+    return `off (${summary.bash} bash call(s) recorded; no fenced decision)`;
+  }
+  if (!contract) return `unproven (no live contract; ${available})`;
+  return `unproven (no bash call recorded under this contract; ${available})`;
 }
 
 /** Live contracts plus open runs that no longer own the pointer. */
@@ -2528,8 +2768,7 @@ function commandStatus(args) {
   // not just a count: an agent needs the id to check, bind, or abandon it.
   renderLive(root, live, userRoot);
   renderStranded(root, stranded);
-  const sandbox = detectSandbox();
-  out(`sandbox: ${sandbox.backend ? `${sandbox.backend} (write fence available)` : `none (${sandbox.reason})`}`);
+  out(`sandbox: ${sandboxStatusText(root, contract)}`);
   const entries = Object.entries(manifest.installed);
   const listed = new Set(entries.flatMap(([, record]) => record.paths ?? []));
   const detected = detectAdapters(root);
@@ -2612,14 +2851,18 @@ function briefText(root, contract, { guarded = true } = {}) {
     `Write scope: ${contract.scope.join(", ") || "(none)"}`,
     `Denied: ${contract.deny.join(", ") || "(none)"}`,
     `Budgets: ${state.files.size}/${contract.budgets.maxFiles} files, ${state.writes}/${contract.budgets.maxWrites} writes`,
-    `Verify: ${contract.verify.map((v) => v.cmd).join(" && ") || "(none)"}`,
+    contract.attestation
+      ? 'Verify: none (attested check: ratchet check --attest --by <who> --reason "...")'
+      : `Verify: ${contract.verify.map((v) => v.cmd).join(" && ") || "(none)"}`,
     "",
   );
   if (guarded) {
     lines.push(
       "Enforced by the guard, not by this prompt:",
       "- Writes outside the scope are denied. Reads are allowed.",
-      "- `ratchet done` refuses without a passing `ratchet check`.",
+      contract.attestation
+        ? "- `ratchet done` refuses without a recorded attestation."
+        : "- `ratchet done` refuses without a passing `ratchet check`.",
       "",
       "If a write is blocked, finish within scope or start a new contract with a wider scope.",
     );
@@ -2736,7 +2979,7 @@ function commandReport(args) {
   out(`run:     ${contract.id}`);
   out(`goal:    ${contract.goal}`);
   out(`events:  ${summary.allow} allow, ${summary.deny} deny${summary.unresolved ? `, ${summary.unresolved} unresolved` : ""}`);
-  out(`checks:  ${checks ? `${checks.ok ? "pass" : "fail"} (${checks.ranAt})` : "not run"}`);
+  out(`checks:  ${checksText(checks)}`);
   out("");
   for (const e of events) {
     // A delegate row names the task it tried to hand off, not a path.
@@ -2768,6 +3011,18 @@ function commandEvidence(args) {
     ci = { recorded: true, commit, ...ciStatus(root, commit) };
   }
   const evidence = buildEvidence(root, contract, { ci });
+  // The certificate builder keeps command results. An attestation is not a
+  // command result, so it gets its own block and the checks line stays empty.
+  const storedChecks = readJson(checksPath(root, contract.id), null);
+  if (isAttestationReport(storedChecks)) {
+    evidence.attestation = storedChecks.attestation ?? null;
+    if (evidence.checks) {
+      evidence.checks.kind = "attestation";
+      evidence.checks.attested = true;
+      evidence.checks.ok = Boolean(storedChecks.ok);
+      evidence.checks.attestation = storedChecks.attestation ?? null;
+    }
+  }
   const clean = evidenceClean(evidence);
   if (args.has("json")) {
     out(JSON.stringify({ ...evidence, clean }, null, 2));
@@ -2780,8 +3035,19 @@ function commandEvidence(args) {
   out(`started:    ${evidence.startedAt}`);
   if (evidence.finishedAt) out(`finished:   ${evidence.finishedAt}`);
   out(`scope:      ${evidence.contract.scope.join(", ") || "(none)"}`);
-  out(`verify:     ${evidence.contract.verify.join(" && ") || "(none)"}`);
-  if (evidence.checks) {
+  out(
+    `verify:     ${
+      evidence.contract.verify.join(" && ") ||
+      (evidence.attestation ? "(none: attested check)" : "(none)")
+    }`,
+  );
+  if (evidence.attestation) {
+    out("checks:     none (attestation, not a command run)");
+    out(
+      `attestation: by ${evidence.attestation.by} at ${evidence.attestation.head ?? "(no git head)"}  (${evidence.attestation.at})`,
+    );
+    out(`reason:     ${evidence.attestation.reason}`);
+  } else if (evidence.checks) {
     const passed = evidence.checks.results.filter((entry) => entry.status === 0).length;
     out(`checks:     ${passed}/${evidence.checks.results.length} pass  (${evidence.checks.ranAt})`);
     for (const entry of evidence.checks.results) {
@@ -3322,7 +3588,7 @@ const COMMAND_HELP = {
   "task start": {
     summary: "Write a contract and make it the current boundary.",
     usage:
-      'ratchet task start [--session <id>] [--user] --role coder --goal "..." --scope "src/**" [--scope "tests/**"] [--max-files N] [--max-writes N] [--verify "npm test"] [--require-brief] [--require-clean] [--pstack] [--bend] [--force]',
+      'ratchet task start [--session <id>] [--user] --role coder --goal "..." --scope "src/**" [--scope "tests/**"] [--max-files N] [--max-writes N] [--verify "npm test" | --attest] [--require-brief] [--require-clean] [--pstack] [--bend] [--force]',
     flags: [
       ["--goal \"...\"", "what the task changes (required)"],
       ["--scope <glob>", "write fence, repeat or comma-separate (required unless --read-only)"],
@@ -3332,6 +3598,7 @@ const COMMAND_HELP = {
       ["--max-files N", "distinct files the run may charge"],
       ["--max-writes N", "write events the run may charge"],
       ["--verify <cmd>", "a command that can fail; repeat for more than one"],
+      ["--attest", "declare an attested check instead of a command (no --verify, no config checks)"],
       ["--read-only", "allow inspection without a verify command"],
       ["--require-clean", "refuse to start from a dirty tracked tree"],
       ["--require-brief", "lock a valid .ratchet/requirements.md by hash"],
@@ -3342,11 +3609,13 @@ const COMMAND_HELP = {
     ],
     examples: [
       'ratchet task start --role coder --goal "fix the parser" --scope "src/**" --verify "npm test"',
+      'ratchet task start --role coder --goal "review the design" --scope "docs/**" --attest',
       "ratchet task start --role deploy --goal \"ship main\" --verify \"gh run watch\"",
     ],
     notes: [
       "A repo root allows one writer contract at a time. A second writer is refused before state changes; use git worktree add for a separate checkout.",
       "A user root keeps manual and session contracts coexisting; --force still replaces only the caller's own run.",
+      "An attested contract runs no commands. It is for a document or a design review, not for a change a command can judge.",
     ],
   },
   "task status": {
@@ -3354,7 +3623,10 @@ const COMMAND_HELP = {
     usage: "ratchet task status [--session <id>]",
     flags: [["--session <id>", "resolve the contract bound to this session or worker alias"]],
     examples: ["ratchet task status", "ratchet task status --session <id>"],
-    notes: ["Prints goal, scope, verify command, remaining budget, live contract ids, and stranded run ids."],
+    notes: [
+      "Prints goal, scope, verify command, remaining budget, live contract ids, and stranded run ids.",
+      "The sandbox line says on, off, or unproven from the run's recorded decisions, not from a backend probe.",
+    ],
   },
   "task bind": {
     summary: "Attach a worker session to the lead's contract.",
@@ -3568,14 +3840,25 @@ const COMMAND_HELP = {
     notes: ["Uses seatbelt on macOS and bubblewrap on Linux; native Windows has no backend."],
   },
   check: {
-    summary: "Run the contract's verification commands and save evidence.",
-    usage: "ratchet check [--session <id>] [--timeout <ms>]",
+    summary: "Run the contract's verification commands, or record an attestation, and save evidence.",
+    usage:
+      'ratchet check [--session <id>] [--timeout <ms>] | ratchet check --attest --by <who> --reason "..." [--session <id>]',
     flags: [
       ["--session <id>", "check that session's contract"],
       ["--timeout <ms>", "per-command timeout (default 120000)"],
+      ["--attest", "record an attestation for a contract started with --attest"],
+      ["--by <who>", "who reviewed the work (required with --attest)"],
+      ["--reason \"...\"", "what was reviewed and why no command can judge it (required)"],
     ],
-    examples: ["ratchet check", "ratchet check --session <id>"],
-    notes: ["A failed check cannot be closed with done."],
+    examples: [
+      "ratchet check",
+      "ratchet check --session <id>",
+      'ratchet check --attest --by "Ada" --reason "read every section against the brief"',
+    ],
+    notes: [
+      "A failed check cannot be closed with done.",
+      "An attestation is not a pass: it records a person and a reason, and it cannot replace a runnable command.",
+    ],
   },
   done: {
     summary: "Close the contract after a passing check.",
@@ -3674,6 +3957,7 @@ const COMMAND_HELP = {
     examples: ["ratchet status", "ratchet status --session <id>"],
     notes: [
       "Prints goal, scope, verify command, remaining budget, every live contract id, and every stranded run id.",
+      "The sandbox line says on, off, or unproven from the run's recorded decisions. A backend on PATH is not proof that it acted.",
     ],
   },
   disable: {
@@ -3746,7 +4030,7 @@ usage:
   ratchet help [command [subcommand]]        # per-command help, or this list
   ratchet init [--force]
   ratchet brief [--init] [--check] [--from <file>] [--force]  # requirements intake
-  ratchet task start [--session <id>] [--user] --role coder --goal "..." --scope "src/**" [--scope "tests/**"] [--max-files N] [--max-writes N] [--verify "npm test"] [--require-brief] [--require-clean] [--pstack] [--bend] [--force]
+  ratchet task start [--session <id>] [--user] --role coder --goal "..." --scope "src/**" [--scope "tests/**"] [--max-files N] [--max-writes N] [--verify "npm test" | --attest] [--require-brief] [--require-clean] [--pstack] [--bend] [--force]
   ratchet task start --role deploy --goal "ship main" --verify "gh run watch"
   ratchet task status [--session <id>]
   ratchet task bind --session <child-id> [--run <id> | --lead <session-id>]
@@ -3763,6 +4047,7 @@ usage:
   ratchet hook pre-commit                     # staged paths vs contract scope, then verify
   ratchet run [--goal "..."] [--scope "src/**"] [--verify "npm test"] [--require-clean] -- <command...>
   ratchet check [--session <id>] [--timeout 120000]
+  ratchet check --attest --by <who> --reason "..." [--session <id>]
   ratchet done [--session <id>]
   ratchet amend [--session <id>] [--brief] --reason "..."  # re-baseline the locked check surface or requirements brief, on the record
   ratchet abandon --reason "..." [--run <id> | --session <id>]  # close a live or stranded run, or clear a stale pointer

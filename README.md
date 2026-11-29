@@ -50,7 +50,7 @@ The whole policy is a small JSON file, readable by any harness, script, or CI jo
 | `scope` | Writable globs. A path that does not match is denied. |
 | `deny` | Always blocked, even inside scope. |
 | `budgets` | Caps on distinct files and writes. Crossing a cap denies. Scratch files (`tmp-*`, `*.tmp`, `scratch/`) and paths inferred from bash do not count. |
-| `verify` | Commands `ratchet check` runs. `ratchet done` refuses unless all exit 0. A non-read-only contract needs at least one that can fail. |
+| `verify` | Commands `ratchet check` runs. `ratchet done` refuses unless all exit 0. A non-read-only contract needs at least one that can fail, or `--attest` when no command can judge the work. |
 | `requireBrief` / `requirementsHash` | The requirements brief is required for this run, plus the hash it was started with. `check` and `done` refuse if the file disappears or changes. |
 | `role` | Capability profile: coder, reviewer, writer, deploy, or a repo-defined role. `deploy` may push from a clean tree and cannot write files. |
 | `goal` | Audit label. |
@@ -184,6 +184,16 @@ ratchet amend --brief --reason "clarified the rollback constraint"
 
 A non-read-only contract must resolve at least one verify command, from `--verify` or from the checks in `.ratchet/config.json`. `ratchet task start` and `ratchet run` refuse an empty list. They also refuse a command that cannot fail: `true`, `:`, `echo ...`, `printf ...`, `exit 0`, or whitespace. Read-only contracts (`--read-only`, or role `reviewer`/`scout`) are exempt because they do not claim to change the tree.
 
+Some work has no command to fail: a document, a design review, a policy change. Declare that the check is an attestation instead:
+
+```bash
+ratchet task start --attest --role coder --goal "review the design" --scope "docs/**"
+ratchet check --attest --by "Ada" --reason "read every section against the brief"
+ratchet done
+```
+
+An attested contract runs no commands and does not adopt the checks in `.ratchet/config.json`. `--attest` and `--verify` cannot be combined, and a deploy contract cannot attest. An attestation records who reviewed the work, why, and the HEAD it covers in the run's `checks.json`. `done` accepts it only for a contract that declared it. The certificate prints `checks: none (attestation, not a command run)`, never `PASS`: an attestation is a recorded judgment, not a command result. A contract that carries any runnable command still has to run it; `ratchet check --attest` refuses that contract.
+
 ### Sessions and worker threads
 
 A contract can be bound to one harness session, making "one contract per thread" real:
@@ -287,7 +297,7 @@ A hook is policy. For a kernel boundary around bash writes, add this to `.ratche
 
 Under a live contract, a bash call then gets a profile that allows reads everywhere and writes only under the static roots of the contract's `scope`, the repo's git directory, temp directories, and common caches. A read-only contract keeps its scope closed, and guard state under `.ratchet` (active pointer, config, kill switch, run contracts and evidence) stays denied even when `scope` is `**`. A write anywhere else fails with `EPERM` inside the kernel, even when the shell classifier missed it. `required: true` refuses bash when the fence cannot be applied.
 
-The backend is `sandbox-exec` (seatbelt) on macOS and `bubblewrap` when `bwrap` is installed on Linux. Native Windows has no kernel fence, so detection reports no backend and `required: true` fails closed; use WSL2 or the git audit there. `ratchet doctor` reports the backend, and `ratchet status` prints it. Run one command under the live profile by hand:
+The backend is `sandbox-exec` (seatbelt) on macOS and `bubblewrap` when `bwrap` is installed on Linux. Native Windows has no kernel fence, so detection reports no backend and `required: true` fails closed; use WSL2 or the git audit there. `ratchet doctor` reports the backend. `ratchet status` reports what the run's recorded decisions prove: `on` names the backend that fenced at least one bash call, `off` says the fence did not act (disabled, advisory, or no fenced decision), and `unproven` says no bash call was recorded under this contract. A backend on `PATH` is not evidence that it acted. Run one command under the live profile by hand:
 
 ```bash
 ratchet sandbox -- npm test
@@ -344,17 +354,17 @@ Pin the deploy run in the verify command. A bare `gh run watch` attaches to the 
 | `ratchet install` | Install adapters and skills for one or more harnesses |
 | `ratchet uninstall` | Remove only the files Ratchet recorded |
 | `ratchet update` | Bring every stale installed adapter copy up to the bundled file; acts by default like install, `--dry-run` prints the plan, `--force` replaces a foreign copy, restart the harness afterwards. Example: `ratchet update --dry-run` |
-| `ratchet status` | Show the contract (optionally `--session`), its age, every live contract in the checkout, stranded runs, installed harnesses, and enabled/disabled state |
+| `ratchet status` | Show the contract (optionally `--session`), its age, every live contract in the checkout, stranded runs, installed harnesses, enabled/disabled state, and whether the write fence acted (`on`, `off`, or `unproven`) |
 | `ratchet disable` / `enable` | Kill switch for the guard, with a recorded reason |
-| `ratchet task start` | Write a contract and make it current; `--session <id>` binds it to a thread; `--user` roots a narrow setup contract at `$HOME`; `--role deploy` allows `git push` from a clean tree with no write scope; `--require-brief` locks a valid `.ratchet/requirements.md`; `--pstack` gates source behind the plan and sketch artifacts; `--bend` gates Bend code behind `LAWS.bend`; `--force` replaces a live contract the caller owns and marks it abandoned |
-| `ratchet task status` | Show scope, budgets, check state, and session (`--session <id>` resolves the thread's contract) |
+| `ratchet task start` | Write a contract and make it current; `--session <id>` binds it to a thread; `--user` roots a narrow setup contract at `$HOME`; `--attest` declares an attested check instead of a command; `--role deploy` allows `git push` from a clean tree with no write scope; `--require-brief` locks a valid `.ratchet/requirements.md`; `--pstack` gates source behind the plan and sketch artifacts; `--bend` gates Bend code behind `LAWS.bend`; `--force` replaces a live contract the caller owns and marks it abandoned |
+| `ratchet task status` | Show scope, budgets, check state, sandbox evidence, and session (`--session <id>` resolves the thread's contract) |
 | `ratchet task bind` | Attach a worker `--session` to the lead's contract (`--run <id>` or `--lead <session-id>`); the worker inherits the boundary |
 | `ratchet task escalate` | Raise a live contract's `--max-files`/`--max-writes` on the record (`--reason` required); lead session only, upward only |
 | `ratchet task rescope` | Add write scope to a live contract on the record (`--add`, `--reason`); lead-only, keeps the same run, base, and observed paths |
 | `ratchet prompt` | Render the contract brief to inject into a system prompt (`--session <id>`) |
 | `ratchet guard` | Enforce one normalised tool event from stdin |
-| `ratchet check` | Run the contract's verification commands, then the configured architecture boundary; save evidence (`--session <id>`) |
-| `ratchet done` | Close the contract after a passing check; refuses changed paths that were neither observed nor amended; `--allow-unobserved "why"` accepts them as a recorded exception |
+| `ratchet check` | Run the contract's verification commands, then the configured architecture boundary, and save evidence; `--attest --by <who> --reason "..."` records an attestation for a contract started with `--attest` (`--session <id>`) |
+| `ratchet done` | Close the contract after a passing check or a recorded attestation; refuses changed paths that were neither observed nor amended; `--allow-unobserved "why"` accepts them as a recorded exception |
 | `ratchet hook pre-commit` | Refuse staged paths outside scope or runtime state, then run the contract's verify commands |
 | `ratchet report` | Show the allow/deny trail for a run; `--session <id>`; `--json` for machine output |
 | `ratchet evidence` | Per-run certificate: checks, changed paths, out-of-scope changes, amendments, approvals, rules; `--run <id>`, `--session <id>`, `--ci`, `--json` |
@@ -374,7 +384,7 @@ Pin the deploy run in the verify command. A bare `gh run watch` attaches to the 
 
 ## Evidence
 
-- **645 deterministic unit and CLI tests**, no network. On non-Windows hosts 644 pass and 1 Windows-only check is skipped; on Windows the same case runs. `npm test`
+- **688 deterministic unit and CLI tests**, no network. On non-Windows hosts 687 pass and 1 Windows-only check is skipped; on Windows the same case runs. `npm test`
 - **32 CLI stress cases**, each in its own process. `npm run test:stress`
 - **Real sessions** in Codex 0.163, Claude Code 2.1.258, pi 1.3.0, OpenCode 2.0.32, and T3 Code Nightly. The per-harness scripts drive real model sessions and need network plus a provider key; the unit and CLI suite does not.
 - **13 rules** in `rules.tsv`, each with a machine enforcer and a proof. `ratchet audit`
@@ -414,7 +424,7 @@ Contracts and events are plain JSON so any harness, script, or CI job can read t
 
 ## Status
 
-v0.2.0. Implemented: explicit contracts, session-bound contracts and worker aliases, requirements intake and brief locking, the no-verify/no-op refusal, `guard`, `check`, `done`, `audit`, `amend`, `abandon`, `approve`, the stop gate, delegate brief checks (`delegate.before`), opt-in prompt routing, installers for five harnesses, a git pre-commit hook, and CI. The default path is still an explicit `ratchet task start`.
+v0.2.0. Implemented: explicit contracts, session-bound contracts and worker aliases, requirements intake and brief locking, the no-verify/no-op refusal, attested checks for work no command can judge, sandbox evidence in `status`, `guard`, `check`, `done`, `audit`, `amend`, `abandon`, `approve`, the stop gate, delegate brief checks (`delegate.before`), opt-in prompt routing, installers for five harnesses, a git pre-commit hook, and CI. The default path is still an explicit `ratchet task start`.
 
 Routing is opt-in: set `auto.enabled` in `.ratchet/config.json`, and `ratchet hook` creates a contract from the prompt at submit time. It reads the prompt locally, makes no model call, and stores a hash rather than the raw text by default. See [`docs/vision.md`](docs/vision.md).
 
