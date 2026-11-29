@@ -61,6 +61,8 @@ test("lifecycle: done releases the contract pointer", (t) => {
   assert.equal(current(dir), null);
   const status = ratchet(dir, ["status"]);
   assert.match(status.stdout, /contract: none/);
+  assert.match(status.stdout, /live: none/);
+  assert.match(status.stdout, /stranded: none/);
   assert.ok(fs.existsSync(path.join(dir, ".ratchet", "runs", id, "result.json")));
 });
 

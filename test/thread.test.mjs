@@ -67,12 +67,12 @@ function hook(dir, session, writePath) {
   );
 }
 
-test("thread: two session contracts can be live in one checkout", (t) => {
+test("thread: a writer and a read-only contract can share a checkout", (t) => {
   const dir = repo(t);
   const a = start(dir, "lead a", "s-a");
   assert.equal(a.status, 0, a.stderr);
   const idA = started(a);
-  const b = start(dir, "lead b", "s-b");
+  const b = start(dir, "lead b", "s-b", ["--read-only"]);
   assert.equal(b.status, 0, b.stderr);
   const idB = started(b);
   assert.ok(idA && idB);
@@ -88,7 +88,7 @@ test("thread: two session contracts can be live in one checkout", (t) => {
 test("thread: check and task status resolve by session, not by the pointer", (t) => {
   const dir = repo(t);
   const idA = started(start(dir, "lead a", "s-a"));
-  const idB = started(start(dir, "lead b", "s-b"));
+  const idB = started(start(dir, "lead b", "s-b", ["--read-only"]));
   // The pointer follows the newest start; session A still owns its own run.
   assert.equal(loadRun(dir)?.id, idB);
 
@@ -112,7 +112,7 @@ test("thread: check and task status resolve by session, not by the pointer", (t)
 test("thread: done --session closes one contract and leaves the other live", (t) => {
   const dir = repo(t);
   const idA = started(start(dir, "lead a", "s-a"));
-  const idB = started(start(dir, "lead b", "s-b"));
+  const idB = started(start(dir, "lead b", "s-b", ["--read-only"]));
 
   assert.equal(ratchet(dir, ["check", "--session", "s-a"]).status, 0);
   const done = ratchet(dir, ["done", "--session", "s-a"]);
@@ -141,7 +141,8 @@ test("thread: a manual contract still refuses a second start", (t) => {
 
   const bySession = start(dir, "session over manual", "s-a");
   assert.equal(bySession.status, 1);
-  assert.match(bySession.stderr, /a manual contract is still live/);
+  assert.match(bySession.stderr, new RegExp(`REFUSED: ${firstId} is already writing`));
+  assert.match(bySession.stderr, /git worktree add/);
   assert.match(bySession.stderr, /ratchet task bind --session s-a/);
 
   // --force still replaces the manual contract the caller owns.
@@ -151,14 +152,16 @@ test("thread: a manual contract still refuses a second start", (t) => {
   assert.equal(resultFor(dir, firstId).verdict, "abandoned");
 });
 
-test("thread: a manual start refuses while a session contract is live", (t) => {
+test("thread: a manual start refuses while a session writer is live", (t) => {
   const dir = repo(t);
   const idA = started(start(dir, "lead a", "s-a"));
 
   const manual = start(dir, "manual intruder");
   assert.equal(manual.status, 1);
-  assert.match(manual.stderr, /session-bound contract\(s\) are live/);
-  assert.match(manual.stderr, /one worktree per lead/);
+  assert.match(manual.stderr, new RegExp(`REFUSED: ${idA} is already writing`));
+  assert.match(manual.stderr, /one shared index and staging area/);
+  assert.match(manual.stderr, /git worktree add/);
+  assert.match(manual.stderr, /one worktree per lead|separate worktree/);
 
   // Even --force cannot turn a session boundary into a manual one, and it must
   // not abandon the session's contract.
@@ -171,7 +174,7 @@ test("thread: a manual start refuses while a session contract is live", (t) => {
 test("thread: --force replaces only the caller's session contract", (t) => {
   const dir = repo(t);
   const idA = started(start(dir, "lead a", "s-a"));
-  const idB = started(start(dir, "lead b", "s-b"));
+  const idB = started(start(dir, "lead b", "s-b", ["--read-only"]));
 
   const replaced = start(dir, "lead a v2", "s-a", ["--force"]);
   assert.equal(replaced.status, 0, replaced.stderr);
@@ -188,7 +191,7 @@ test("thread: --force replaces only the caller's session contract", (t) => {
 test("thread: task bind attaches a worker session to the lead's contract", (t) => {
   const dir = repo(t);
   const idA = started(start(dir, "lead a", "s-lead"));
-  const idB = started(start(dir, "lead b", "s-other"));
+  const idB = started(start(dir, "lead b", "s-other", ["--read-only"]));
   assert.equal(loadRun(dir)?.id, idB);
 
   const bound = ratchet(dir, ["task", "bind", "--session", "s-child", "--run", idA]);
@@ -230,7 +233,7 @@ test("thread: task bind attaches a worker session to the lead's contract", (t) =
 test("thread: abandon --session closes one contract and refuses a worker", (t) => {
   const dir = repo(t);
   const idA = started(start(dir, "lead a", "s-a"));
-  const idB = started(start(dir, "lead b", "s-b"));
+  const idB = started(start(dir, "lead b", "s-b", ["--read-only"]));
   assert.equal(ratchet(dir, ["task", "bind", "--session", "s-child", "--run", idA]).status, 0);
 
   const worker = ratchet(dir, ["abandon", "--session", "s-child", "--reason", "not mine"]);
@@ -249,7 +252,7 @@ test("thread: abandon --session closes one contract and refuses a worker", (t) =
 test("thread: digest --thread filters rows by session and alias", (t) => {
   const dir = repo(t);
   const idA = started(start(dir, "lead a", "s-a"));
-  const idB = started(start(dir, "lead b", "s-b"));
+  const idB = started(start(dir, "lead b", "s-b", ["--read-only"]));
   assert.equal(ratchet(dir, ["task", "bind", "--session", "s-child", "--run", idA]).status, 0);
 
   const filtered = ratchet(dir, ["digest", "--thread", "s-a", "--json"]);
@@ -281,7 +284,7 @@ test("thread: digest --thread filters rows by session and alias", (t) => {
 test("thread: status lists every live contract and warns about the shared checkout", (t) => {
   const dir = repo(t);
   const idA = started(start(dir, "lead a", "s-a"));
-  const idB = started(start(dir, "lead b", "s-b"));
+  const idB = started(start(dir, "lead b", "s-b", ["--read-only"]));
 
   const status = ratchet(dir, ["status"]);
   assert.equal(status.status, 0, status.stderr);
@@ -327,7 +330,7 @@ test("thread: a forced start is allowed only for the session that owns the contr
 test("thread: a manual check names an ambiguous session-bound current contract", (t) => {
   const dir = repo(t);
   assert.equal(start(dir, "bound", "ses-bound").status, 0);
-  assert.equal(start(dir, "other", "ses-other").status, 0);
+  assert.equal(start(dir, "other", "ses-other", ["--read-only"]).status, 0);
 
   const manual = ratchet(dir, ["check"]);
   assert.equal(manual.status, 1);

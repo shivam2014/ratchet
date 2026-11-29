@@ -5,6 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 
+import { createContract, saveContract } from "../lib/contract.mjs";
+
 const BIN = path.join(import.meta.dirname, "..", "bin", "ratchet.mjs");
 
 function repo(t) {
@@ -114,7 +116,18 @@ test("pre-commit: multiple live contracts require RATCHET_SESSION", (t) => {
   const dir = repo(t);
   assert.equal(ratchet(dir, ["init"]).status, 0);
   assert.equal(start(dir, "a/**", "ses-a").status, 0);
-  assert.equal(start(dir, "b/**", "ses-b").status, 0);
+  // A repo root refuses a second writer at task start. The hook still has to
+  // handle legacy multi-live state, so build that state directly.
+  const legacy = createContract(dir, {
+    goal: "precommit ses-b b/**",
+    role: "coder",
+    scope: ["b/**"],
+    verify: ["node --version"],
+    maxFiles: 12,
+    maxWrites: 120,
+  });
+  legacy.session_id = "ses-b";
+  saveContract(dir, legacy);
   stage(dir, "a/x.ts");
 
   const ambiguous = ratchet(dir, ["hook", "pre-commit"]);

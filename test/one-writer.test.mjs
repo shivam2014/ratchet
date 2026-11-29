@@ -1,0 +1,150 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import { BIN, runNode, tempRepo } from "./helpers.mjs";
+
+const VERIFY = 'node -e "process.exit(0)"';
+
+function ratchet(cwd, args, env = process.env) {
+  return runNode([BIN, ...args], { cwd, env });
+}
+
+function start(dir, { goal, session = null, role = "coder", extra = [], env = process.env }) {
+  return ratchet(dir, [
+    "task", "start",
+    "--role", role,
+    "--goal", goal,
+    "--scope", "src/**",
+    "--verify", VERIFY,
+    ...(session ? ["--session", session] : []),
+    ...extra,
+  ], env);
+}
+
+function current(dir) {
+  const file = path.join(dir, ".ratchet", "current");
+  return fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim() : null;
+}
+
+function runIds(dir) {
+  return fs.readdirSync(path.join(dir, ".ratchet", "runs")).sort();
+}
+
+function resultFile(dir, id) {
+  return path.join(dir, ".ratchet", "runs", id, "result.json");
+}
+
+function startOk(dir, options) {
+  const result = start(dir, options);
+  assert.equal(result.status, 0, result.stderr);
+  return result;
+}
+
+test("one writer: a repo root refuses a second writer before touching state", (t) => {
+  const dir = tempRepo(t, "ratchet-one-writer-", { name: "one-writer", private: true });
+  assert.equal(ratchet(dir, ["init"]).status, 0);
+  startOk(dir, { goal: "writer a", session: "s-a" });
+  const idA = current(dir);
+  const idsBefore = runIds(dir);
+  const pointerBefore = fs.readFileSync(path.join(dir, ".ratchet", "current"), "utf8");
+
+  const second = start(dir, { goal: "writer b", session: "s-b" });
+  assert.equal(second.status, 1);
+  assert.match(second.stderr, new RegExp(`REFUSED: ${idA} is already writing in this checkout`));
+  assert.match(second.stderr, /one shared index and staging area/);
+  assert.match(second.stderr, /git worktree add/);
+  // The refusal names a concrete sibling path, not just "use a worktree".
+  assert.ok(second.stderr.includes(`${path.basename(dir)}-s-a`), second.stderr);
+  assert.ok(second.stderr.includes(`ratchet abandon --run ${idA}`), second.stderr);
+
+  // Nothing was staged for the refused writer: no run dir, no pointer move,
+  // and the live contract was not abandoned.
+  assert.deepEqual(runIds(dir), idsBefore);
+  assert.equal(fs.readFileSync(path.join(dir, ".ratchet", "current"), "utf8"), pointerBefore);
+  assert.equal(fs.existsSync(resultFile(dir, idA)), false);
+
+  // --force from another session must refuse before abandoning the live run.
+  const forced = start(dir, { goal: "writer forced", session: "s-c", extra: ["--force"] });
+  assert.equal(forced.status, 1);
+  assert.match(forced.stderr, new RegExp(`REFUSED: ${idA} is already writing`));
+  assert.deepEqual(runIds(dir), idsBefore);
+  assert.equal(fs.existsSync(resultFile(dir, idA)), false);
+
+  // A reader does not claim the staging area, so it may join the writer.
+  const reader = startOk(dir, { goal: "reader", session: "s-read", role: "reviewer", extra: ["--read-only"] });
+  const idRead = reader.stdout.match(/^run:\s+(\S+)$/m)?.[1];
+  assert.ok(idRead);
+
+  const status = ratchet(dir, ["status"]);
+  assert.equal(status.status, 0, status.stderr);
+  assert.match(status.stdout, /live: 2 contract\(s\) in this checkout/);
+  assert.match(status.stdout, new RegExp(idA));
+  assert.match(status.stdout, new RegExp(idRead));
+});
+
+test("one writer: a manual writer blocks a session writer and names the worktree", (t) => {
+  const dir = tempRepo(t, "ratchet-one-writer-", { name: "one-writer", private: true });
+  assert.equal(ratchet(dir, ["init"]).status, 0);
+  startOk(dir, { goal: "manual writer" });
+  const id = current(dir);
+
+  const session = start(dir, { goal: "session writer", session: "s-late" });
+  assert.equal(session.status, 1);
+  assert.match(session.stderr, new RegExp(`REFUSED: ${id} is already writing`));
+  assert.match(session.stderr, /git worktree add/);
+  assert.equal(fs.existsSync(resultFile(dir, id)), false);
+});
+
+test("one writer: two read-only contracts coexist without a writer", (t) => {
+  const dir = tempRepo(t, "ratchet-one-writer-", { name: "one-writer", private: true });
+  assert.equal(ratchet(dir, ["init"]).status, 0);
+  const first = startOk(dir, { goal: "reader a", session: "r-a", role: "reviewer", extra: ["--read-only"] });
+  const second = startOk(dir, { goal: "reader b", session: "r-b", role: "reviewer", extra: ["--read-only"] });
+  const idA = first.stdout.match(/^run:\s+(\S+)$/m)?.[1];
+  const idB = second.stdout.match(/^run:\s+(\S+)$/m)?.[1];
+  assert.ok(idA && idB);
+
+  const status = ratchet(dir, ["status"]);
+  assert.equal(status.status, 0, status.stderr);
+  assert.match(status.stdout, /live: 2 contract\(s\) in this checkout/);
+  assert.match(status.stdout, new RegExp(idA));
+  assert.match(status.stdout, new RegExp(idB));
+});
+
+test("one writer: --force still replaces the caller's own writer", (t) => {
+  const dir = tempRepo(t, "ratchet-one-writer-", { name: "one-writer", private: true });
+  assert.equal(ratchet(dir, ["init"]).status, 0);
+  startOk(dir, { goal: "first", session: "s-own" });
+  const firstId = current(dir);
+
+  const replaced = startOk(dir, { goal: "second", session: "s-own", extra: ["--force"] });
+  const secondId = current(dir);
+  assert.notEqual(secondId, firstId);
+  assert.match(replaced.stdout, new RegExp(`superseded: ${firstId}`));
+  assert.equal(JSON.parse(fs.readFileSync(resultFile(dir, firstId), "utf8")).verdict, "abandoned");
+  assert.equal(fs.existsSync(resultFile(dir, secondId)), false);
+});
+
+test("one writer: a user root keeps manual and session writers coexisting", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ratchet-one-writer-home-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const env = { ...process.env, HOME: root, USERPROFILE: root };
+  assert.equal(ratchet(root, ["init"], env).status, 0);
+
+  const manual = start(root, { goal: "manual notes", env });
+  assert.equal(manual.status, 0, manual.stderr);
+  const manualId = current(root);
+
+  const session = start(root, { goal: "session docs", session: "s-user", env });
+  assert.equal(session.status, 0, session.stderr);
+  // The session contract must not steal the CLI fallback from the manual one.
+  assert.equal(current(root), manualId);
+
+  const status = ratchet(root, ["status", "--session", "s-user"], env);
+  assert.equal(status.status, 0, status.stderr);
+  assert.match(status.stdout, /live: 2 contract\(s\) in this user root/);
+  assert.match(status.stdout, /user root; contracts fence their own scope/);
+});

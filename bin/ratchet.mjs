@@ -30,11 +30,13 @@ import {
   detectChecks,
   eventsPath,
   isSessionBound,
+  isWriterContract,
   latestRun,
   liveRuns,
   loadConfig,
   loadRun,
   loadRunForSession,
+  remainingBudget,
   runDir,
   runFinished,
   saveConfig,
@@ -104,6 +106,10 @@ function parseArgs(argv) {
     if (arg === "--") {
       positional.push(...argv.slice(i + 1));
       break;
+    }
+    if (arg === "-h") {
+      add("help", true);
+      continue;
     }
     if (!arg.startsWith("--")) {
       positional.push(arg);
@@ -746,6 +752,38 @@ function normaliseScope(root, value, flag = "--scope") {
   return text;
 }
 
+/**
+ * A repo checkout has one index and one staging area. Name a sibling worktree,
+ * not a shared root, so the second writer can start without racing the first.
+ */
+function writerWorktreeHint(root, contract) {
+  const base = path.basename(root) || "repo";
+  const label = slug(leadSession(contract) || contract.goal || contract.id, 24);
+  const target = path.join(path.dirname(root), `${base}-${label}`);
+  const branch = `ratchet/${label}`;
+  return [
+    `  git worktree add ${shellQuote(target)} -b ${shellQuote(branch)}`,
+    `  cd ${shellQuote(target)} && ratchet init && ratchet task start ...`,
+  ].join("\n");
+}
+
+function refuseSecondWriter(root, contract, sessionId = null) {
+  const lead = leadSession(contract);
+  fail(
+    [
+      `REFUSED: ${contract.id} is already writing in this checkout.`,
+      `A repo root has one shared index and staging area; a second writer contract would race it (${contract.goal}).`,
+      "Use a separate worktree for the new contract:",
+      writerWorktreeHint(root, contract),
+      ...(sessionId
+        ? [`or attach this session to it: ratchet task bind --session ${sessionId} --run ${contract.id}`]
+        : []),
+      `or finish the live writer: ratchet done${lead ? ` --session ${lead}` : ""}`,
+      `or close it: ratchet abandon --run ${contract.id} --reason "..."`,
+    ].join("\n"),
+  );
+}
+
 function commandTask(args) {
   const sub = args.positional[0];
   const userMode = args.has("user");
@@ -759,16 +797,22 @@ function commandTask(args) {
     const contract = requireContract(root, sessionId);
     const state = loadState(root, contract.id);
     const checks = readJson(checksPath(root, contract.id), null);
-    out(`run:     ${contract.id}`);
-    out(`root:    ${contract.root ?? root}`);
-    out(`goal:    ${contract.goal}`);
-    out(`role:    ${contract.role}${contract.readOnly ? " (read-only)" : ""}`);
-    out(`session: ${describeSession(contract)}`);
-    out(`scope:   ${contract.scope.join(", ") || "(none)"}${rescopes(contract)}`);
-    if (contract.requireBrief) out(`brief:   ${BRIEF_FILE} (${shortHash(contract.requirementsHash)})`);
-    out(`budgets: ${state.files.size}/${contract.budgets.maxFiles} files, ${state.writes}/${contract.budgets.maxWrites} writes${escalations(contract)}`);
-    out(`last:    ${lastWriteLine(root, contract.id)}`);
-    out(`checks:  ${checks ? (checks.ok ? "pass" : "fail") + " (" + checks.ranAt + ")" : "not run"}`);
+    const budget = budgetFacts(contract, state);
+    const { live, stranded } = statusInventory(root);
+    out(`run:       ${contract.id}`);
+    out(`root:      ${contract.root ?? root}`);
+    out(`goal:      ${contract.goal}`);
+    out(`role:      ${contract.role}${contract.readOnly ? " (read-only)" : ""}`);
+    out(`session:   ${describeSession(contract)}`);
+    out(`scope:     ${contract.scope.join(", ") || "(none)"}${rescopes(contract)}`);
+    if (contract.requireBrief) out(`brief:     ${BRIEF_FILE} (${shortHash(contract.requirementsHash)})`);
+    out(`verify:    ${verifyText(contract)}`);
+    out(`budgets:   ${budget.used}${escalations(contract)}`);
+    out(`remaining: ${budget.remaining}`);
+    out(`last:      ${lastWriteLine(root, contract.id)}`);
+    out(`checks:    ${checksText(checks)}`);
+    renderLive(root, live, userRoot);
+    renderStranded(root, stranded);
     return;
   }
 
@@ -846,6 +890,17 @@ function commandTask(args) {
     );
   }
 
+  // A repo root has one index and one staging area: a reader may join, but a
+  // second writer must take its own worktree. Check this before --force
+  // abandons anything and before the new contract writes state.
+  const otherLive = live.filter(
+    (contract) => !owned.includes(contract) && !workerFor.includes(contract),
+  );
+  if (!userRoot && !taskReadOnly(args) && role !== "deploy") {
+    const writer = otherLive.find((contract) => isWriterContract(contract));
+    if (writer) refuseSecondWriter(root, writer, sessionId);
+  }
+
   if (blockers.length) {
     const first = blockers[0];
     fail(
@@ -881,6 +936,9 @@ function commandTask(args) {
           ? `or close it with: ratchet abandon --session ${sessionId} --reason "..."`
           : 'or close it with: ratchet abandon --reason "..."',
         "or replace it with: ratchet task start --force ... (records the old one as abandoned)",
+        ...(!userRoot && isWriterContract(first)
+          ? ["or run the new task in a separate worktree:", writerWorktreeHint(root, first)]
+          : []),
       ].join("\n"),
     );
   }
@@ -2359,12 +2417,76 @@ function lastWriteLine(root, id) {
   return last ? `${last}  (${formatAge(last)})` : "no writes yet";
 }
 
+/** The command `ratchet check` will run for this contract. */
+function verifyText(contract) {
+  return (contract.verify ?? []).map((entry) => entry.cmd).join(" && ") || "(none)";
+}
+
+/** Used and remaining budget in one place so both status views agree. */
+function budgetFacts(contract, state) {
+  const left = remainingBudget(contract, state);
+  return {
+    used: `${left.usedFiles}/${left.maxFiles} files, ${left.usedWrites}/${left.maxWrites} writes`,
+    remaining: `${left.files} files, ${left.writes} writes`,
+  };
+}
+
+function checksText(checks) {
+  return checks ? `${checks.ok ? "pass" : "fail"} (${checks.ranAt})` : "not run";
+}
+
+/** Live contracts plus open runs that no longer own the pointer. */
+function statusInventory(root) {
+  const live = liveRuns(root);
+  const liveIds = new Set(live.map((run) => run.id));
+  const stranded = allRuns(root).filter((run) => !runFinished(root, run.id) && !liveIds.has(run.id));
+  return { live, stranded };
+}
+
+function renderLive(root, live, userRoot) {
+  if (!live.length) {
+    out("live: none");
+    return;
+  }
+  out(`live: ${live.length} contract(s) in this ${userRoot ? "user root" : "checkout"}`);
+  for (const run of live) {
+    out(
+      `  ${run.id}  session: ${describeSession(run)}  ${run.goal}  ` +
+        `(${formatAge(run.createdAt)}, last write: ${lastWriteAt(root, run.id) ?? "none"})`,
+    );
+  }
+  if (live.length > 1) {
+    if (userRoot) {
+      out("note: user root; contracts fence their own scope. The manual contract stays the CLI fallback.");
+    } else {
+      out(
+        "WARN  more than one live contract shares this checkout. The git index and working tree are shared, " +
+          "so file conflicts are still possible. Use one worktree per lead.",
+      );
+    }
+  }
+}
+
+function renderStranded(root, stranded) {
+  if (!stranded.length) {
+    out("stranded: none");
+    return;
+  }
+  out(
+    `stranded: ${stranded.length} open run(s) with no pointer  ` +
+      '(close with ratchet abandon --run <id> --reason "...")',
+  );
+  for (const run of stranded) {
+    out(`  ${run.id}  ${run.goal}  (${formatAge(run.createdAt)})`);
+  }
+}
+
 function commandStatus(args) {
   const root = findRoot(process.cwd());
   const userRoot = isUserRoot(root);
   const sessionId = flagValue(args, "session");
   const contract = contractForSession(root, sessionId);
-  const live = liveRuns(root);
+  const { live, stranded } = statusInventory(root);
   const disabled = disabledState(root);
   const manifest = loadManifest(root);
   out(`ratchet: ${disabled ? "DISABLED" : "enabled"}`);
@@ -2376,33 +2498,25 @@ function commandStatus(args) {
     out(`       clear with: ratchet abandon --run ${stale.id} --reason "stale pointer"`);
   }
   if (contract) {
+    const state = loadState(root, contract.id);
+    const checks = readJson(checksPath(root, contract.id), null);
+    const budget = budgetFacts(contract, state);
+    out(`goal:    ${contract.goal}`);
     out(`started: ${contract.createdAt}  (${formatAge(contract.createdAt)})`);
     out(`root:    ${contract.root ?? root}`);
     out(`session: ${describeSession(contract)}`);
+    out(`scope:   ${contract.scope.join(", ") || "(none)"}${rescopes(contract)}`);
+    if (contract.requireBrief) out(`brief:   ${BRIEF_FILE} (${shortHash(contract.requirementsHash)})`);
+    out(`verify:  ${verifyText(contract)}`);
+    out(`budgets: ${budget.used}${escalations(contract)}`);
+    out(`remaining: ${budget.remaining}`);
+    out(`checks:  ${checksText(checks)}`);
     out(`last:    ${lastWriteLine(root, contract.id)}`);
   }
-  // A user root is shared; a checkout has one index and one working tree.
-  if (live.length > 1 || (live.length === 1 && live[0].id !== contract?.id)) {
-    out(`live: ${live.length} contract(s) in this ${userRoot ? "user root" : "checkout"}`);
-    for (const run of live) {
-      out(
-        `  ${run.id}  session: ${describeSession(run)}  ${run.goal}  ` +
-          `(${formatAge(run.createdAt)}, last write: ${lastWriteAt(root, run.id) ?? "none"})`,
-      );
-    }
-  }
-  if (live.length > 1) {
-    if (userRoot) {
-      out("note: user root; contracts fence their own scope. The manual contract stays the CLI fallback.");
-    } else {
-      out("WARN  more than one live contract shares this checkout. The git index and working tree are shared, so file conflicts are still possible. Use one worktree per lead.");
-    }
-  }
-  const liveIds = new Set(live.map((run) => run.id));
-  const stranded = allRuns(root).filter((run) => !runFinished(root, run.id) && !liveIds.has(run.id));
-  if (stranded.length) {
-    out(`stranded: ${stranded.length} open run(s) with no pointer  (close with ratchet abandon --run <id> --reason "...")`);
-  }
+  // The resume view names every live contract and every stranded run by id,
+  // not just a count: an agent needs the id to check, bind, or abandon it.
+  renderLive(root, live, userRoot);
+  renderStranded(root, stranded);
   const sandbox = detectSandbox();
   out(`sandbox: ${sandbox.backend ? `${sandbox.backend} (write fence available)` : `none (${sandbox.reason})`}`);
   const entries = Object.entries(manifest.installed);
@@ -2865,10 +2979,393 @@ function commandArch(args) {
   out("boundary: pass (declared import edges only, not design quality)");
 }
 
+/**
+ * Per-command help. `ratchet help <command>` and `<command> --help` answer the
+ * question asked instead of dumping every command into the terminal.
+ */
+const COMMAND_HELP = {
+  init: {
+    summary: "Detect the repo's checks and write .ratchet/config.json.",
+    usage: "ratchet init [--force] [--root <path>]",
+    flags: [
+      ["--force", "replace an existing .ratchet/config.json"],
+      ["--root <path>", "initialise another directory (default: cwd)"],
+    ],
+    examples: ["ratchet init"],
+    notes: ["A git worktree inherits its main checkout's checks and gates; runs stay worktree-local."],
+  },
+  brief: {
+    summary: "Write or validate the requirements intake that a contract can lock.",
+    usage: "ratchet brief [--init] [--check] [--from <file>] [--force]",
+    flags: [
+      ["--init", "write the empty .ratchet/requirements.md template"],
+      ["--check", "validate the required sections and report what is missing"],
+      ["--from <file>", "render answers from a JSON or Markdown file"],
+      ["--force", "replace an existing template"],
+    ],
+    examples: ["ratchet brief --init", "ratchet brief --check"],
+    notes: [
+      'task start --require-brief locks the file by hash; accept an intended edit with: ratchet amend --brief --reason "..."',
+    ],
+  },
+  task: {
+    summary: "Start, inspect, bind, or amend a task contract.",
+    usage: "ratchet task <start|status|bind|escalate|rescope> [options]",
+    examples: [
+      'ratchet task start --role coder --goal "..." --scope "src/**" --verify "npm test"',
+      "ratchet task status --session <id>",
+      "ratchet task bind --session <child-id> --run <lead-run>",
+    ],
+    notes: [
+      "A repo root allows one writer contract at a time. A second writer is refused before state changes; use git worktree add for a separate checkout.",
+      "A user root keeps the shared manual-plus-session model.",
+    ],
+  },
+  "task start": {
+    summary: "Write a contract and make it the current boundary.",
+    usage:
+      'ratchet task start [--session <id>] [--user] --role coder --goal "..." --scope "src/**" [--scope "tests/**"] [--max-files N] [--max-writes N] [--verify "npm test"] [--require-brief] [--require-clean] [--pstack] [--bend] [--force]',
+    flags: [
+      ["--goal \"...\"", "what the task changes (required)"],
+      ["--scope <glob>", "write fence, repeat or comma-separate (required unless --read-only)"],
+      ["--role <role>", "coder (default), reviewer/scout/researcher (read-only), or deploy"],
+      ["--session <id>", "bind the contract to one harness session"],
+      ["--user", "root a narrow contract at $HOME instead of the repo"],
+      ["--max-files N", "distinct files the run may charge"],
+      ["--max-writes N", "write events the run may charge"],
+      ["--verify <cmd>", "a command that can fail; repeat for more than one"],
+      ["--read-only", "allow inspection without a verify command"],
+      ["--require-clean", "refuse to start from a dirty tracked tree"],
+      ["--require-brief", "lock a valid .ratchet/requirements.md by hash"],
+      ["--pstack", "gate source changes behind .ratchet/plan.md and sketch.md"],
+      ["--bend", "gate Bend changes behind LAWS.bend"],
+      ["--deny <glob>", "add a denied path to this contract"],
+      ["--force", "replace a live contract the caller owns"],
+    ],
+    examples: [
+      'ratchet task start --role coder --goal "fix the parser" --scope "src/**" --verify "npm test"',
+      "ratchet task start --role deploy --goal \"ship main\" --verify \"gh run watch\"",
+    ],
+    notes: [
+      "A repo root allows one writer contract at a time. A second writer is refused before state changes; use git worktree add for a separate checkout.",
+      "A user root keeps manual and session contracts coexisting; --force still replaces only the caller's own run.",
+    ],
+  },
+  "task status": {
+    summary: "Show the contract a session is working under, plus live and stranded runs.",
+    usage: "ratchet task status [--session <id>]",
+    flags: [["--session <id>", "resolve the contract bound to this session or worker alias"]],
+    examples: ["ratchet task status", "ratchet task status --session <id>"],
+    notes: ["Prints goal, scope, verify command, remaining budget, live contract ids, and stranded run ids."],
+  },
+  "task bind": {
+    summary: "Attach a worker session to the lead's contract.",
+    usage: "ratchet task bind --session <child-id> [--run <id> | --lead <session-id>]",
+    flags: [
+      ["--session <child-id>", "the worker session to bind (required)"],
+      ["--run <id>", "the lead's run, when it is not the current contract"],
+      ["--lead <session-id>", "resolve the lead's contract by its session"],
+    ],
+    examples: ["ratchet task bind --session child-1 --run 20261129-120000-task"],
+    notes: [
+      "The worker inherits scope, budgets, checks, and evidence. It cannot close or amend the lead's run.",
+    ],
+  },
+  "task escalate": {
+    summary: "Raise a live contract's budget on the record.",
+    usage: 'ratchet task escalate [--session <id>] --max-files N --max-writes N --reason "..."',
+    flags: [
+      ["--session <id>", "the lead session (or a manual contract)"],
+      ["--max-files N", "new distinct-file ceiling"],
+      ["--max-writes N", "new write-event ceiling"],
+      ["--reason \"...\"", "why the budget moved (required)"],
+    ],
+    examples: ['ratchet task escalate --max-writes 200 --reason "two more test files than planned"'],
+    notes: ["Escalate only raises a budget, and only the lead session may call it."],
+  },
+  "task rescope": {
+    summary: "Add write scope to a live contract on the record.",
+    usage: 'ratchet task rescope [--session <id>] --add "glob" --reason "..."',
+    flags: [
+      ["--session <id>", "the lead session (or a manual contract)"],
+      ["--add <glob>", "one glob to add; repeat or comma-separate"],
+      ["--reason \"...\"", "why the scope moved (required)"],
+    ],
+    examples: ['ratchet task rescope --add "adapters/**" --reason "commit the adapter change"'],
+    notes: ["Add-only. The run, base, event log, and certificate stay the same."],
+  },
+  report: {
+    summary: "Show the guard's allow/deny trail for a run.",
+    usage: "ratchet report [--session <id>] [--json]",
+    flags: [
+      ["--session <id>", "resolve the run by session"],
+      ["--json", "machine-readable output"],
+    ],
+    examples: ["ratchet report", "ratchet report --json"],
+  },
+  evidence: {
+    summary: "Print the run certificate: checks, changes, exceptions, and CI.",
+    usage: "ratchet evidence [--run <id> | --session <id>] [--ci] [--json]",
+    flags: [
+      ["--run <id>", "certificate for one run"],
+      ["--session <id>", "resolve the run by session"],
+      ["--ci", "attach the cached CI status for the run's commit"],
+      ["--json", "machine-readable output"],
+    ],
+    examples: ["ratchet evidence", "ratchet evidence --run <id> --ci"],
+  },
+  digest: {
+    summary: "Roll up recent runs, guard wiring, scope, and outstanding fixes.",
+    usage: "ratchet digest [--limit N] [--thread <id>] [--root <path>] [--ci] [--json]",
+    flags: [
+      ["--limit N", "how many recent runs to include (default 30)"],
+      ["--thread <id>", "filter to one session or worker alias"],
+      ["--root <path>", "checkout to report; repeat for several"],
+      ["--ci", "attach the current run's cached CI status"],
+      ["--json", "machine-readable output"],
+    ],
+    examples: ["ratchet digest", "ratchet digest --thread <id>"],
+    notes: ["Exits 1 when a worker fix or decision is outstanding."],
+  },
+  ci: {
+    summary: "Report CI status for a run's commit, or HEAD.",
+    usage: "ratchet ci [--run <id>] [--json]",
+    flags: [
+      ["--run <id>", "use this run's commit instead of HEAD"],
+      ["--json", "machine-readable output"],
+    ],
+    examples: ["ratchet ci", "ratchet ci --run <id>"],
+    notes: ["Uses an authenticated gh CLI and caches the answer per commit; unknown is not fatal."],
+  },
+  arch: {
+    summary: "Check declared import boundaries and cycles.",
+    usage: "ratchet arch [--json]",
+    flags: [["--json", "machine-readable output"]],
+    examples: ["ratchet arch"],
+    notes: ["Not a design review: it enforces only architecture rules in .ratchet/config.json."],
+  },
+  prompt: {
+    summary: "Render the contract brief for a system prompt.",
+    usage: "ratchet prompt [--session <id>] [--json]",
+    flags: [
+      ["--session <id>", "resolve the contract by session"],
+      ["--json", "machine-readable output"],
+    ],
+    examples: ["ratchet prompt"],
+  },
+  guard: {
+    summary: "Enforce one normalised tool event from stdin.",
+    usage: "ratchet guard [--format claude|json]",
+    flags: [["--format claude|json", "hook-specific output shape"]],
+    examples: ['printf \'{"tool":"write","input":{"path":"src/a.ts"}}\' | ratchet guard'],
+    notes: ["Exit 0 allows, exit 2 denies. The reason names the scope, budget, or rule."],
+  },
+  hook: {
+    summary: "Handle a normalised lifecycle event from stdin.",
+    usage: "ratchet hook [pre-commit]",
+    flags: [["pre-commit", "audit staged paths and run the contract's verify commands"]],
+    examples: ["ratchet hook", "ratchet hook pre-commit"],
+  },
+  "hook pre-commit": {
+    summary: "Refuse staged paths outside scope, then run the verify commands.",
+    usage: "ratchet hook pre-commit",
+    flags: [],
+    examples: ["ratchet hook pre-commit"],
+    notes: ["Installs as the repo's pre-commit hook when ratchet install wires it."],
+  },
+  run: {
+    summary: "Run one command under a contract the wrapper audits afterwards.",
+    usage:
+      'ratchet run [--goal "..."] [--scope "src/**"] [--verify "npm test"] [--require-clean] -- <command...>',
+    flags: [
+      ["--goal \"...\"", "what the run changes"],
+      ["--scope <glob>", "write fence"],
+      ["--verify <cmd>", "command that can fail"],
+      ["--require-clean", "refuse a dirty tracked tree"],
+    ],
+    examples: ['ratchet run --goal "tests" --scope "src/**" --verify "npm test" -- npm test'],
+    notes: ["The wrapper audits after the command exits; the guard still enforces during the run."],
+  },
+  sandbox: {
+    summary: "Run one command behind the platform write fence.",
+    usage: "ratchet sandbox -- <command...>",
+    examples: ['ratchet sandbox -- npm test'],
+    notes: ["Uses seatbelt on macOS and bubblewrap on Linux; native Windows has no backend."],
+  },
+  check: {
+    summary: "Run the contract's verification commands and save evidence.",
+    usage: "ratchet check [--session <id>] [--timeout <ms>]",
+    flags: [
+      ["--session <id>", "check that session's contract"],
+      ["--timeout <ms>", "per-command timeout (default 120000)"],
+    ],
+    examples: ["ratchet check", "ratchet check --session <id>"],
+    notes: ["A failed check cannot be closed with done."],
+  },
+  done: {
+    summary: "Close the contract after a passing check.",
+    usage: "ratchet done [--session <id>] [--allow-unobserved \"why\"]",
+    flags: [
+      ["--session <id>", "close that session's contract"],
+      ["--allow-unobserved \"why\"", "accept changed paths the guard never saw, as a recorded exception"],
+    ],
+    examples: ["ratchet done", "ratchet done --session <id>"],
+    notes: ["Refuses without a passing check, or with changed paths outside scope."],
+  },
+  amend: {
+    summary: "Re-baseline the locked check surface or requirements brief, on the record.",
+    usage: 'ratchet amend [--session <id>] [--brief] --reason "..."',
+    flags: [
+      ["--session <id>", "the lead session"],
+      ["--brief", "accept an intended .ratchet/requirements.md edit"],
+      ["--reason \"...\"", "why the lock moved (required)"],
+    ],
+    examples: ['ratchet amend --reason "the parser test is part of the check surface now"'],
+  },
+  abandon: {
+    summary: "Close a live or stranded run without claiming success.",
+    usage: 'ratchet abandon --reason "..." [--run <id> | --session <id>]',
+    flags: [
+      ["--run <id>", "close one run, live or stranded"],
+      ["--session <id>", "close that session's contract"],
+      ["--reason \"...\"", "why the run is closing (required)"],
+    ],
+    examples: ['ratchet abandon --run <id> --reason "superseded"'],
+  },
+  approve: {
+    summary: "Allow one operational hard rule for the lead's contract.",
+    usage: 'ratchet approve [--session <id>] --rule force-push --reason "..."',
+    flags: [
+      ["--rule <name>", "force-push, hard-reset, or git-clean"],
+      ["--session <id>", "the lead session"],
+      ["--reason \"...\"", "why the rule is safe this time (required)"],
+    ],
+    examples: ['ratchet approve --rule force-push --reason "fresh public history"'],
+  },
+  audit: {
+    summary: "Check every rule has a machine enforcer and a proof.",
+    usage: "ratchet audit [--json]",
+    flags: [["--json", "machine-readable output"]],
+    examples: ["ratchet audit"],
+    notes: ["A rule that nothing enforces is a wish, not a gate."],
+  },
+  doctor: {
+    summary: "Check the harness install, hooks, trust, and sandbox backend.",
+    usage: "ratchet doctor [--harness codex,claude|all]",
+    flags: [["--harness <list>", "verify specific adapters (comma-separated, or all)"]],
+    examples: ["ratchet doctor", "ratchet doctor --harness claude"],
+  },
+  sync: {
+    summary: "Write the managed AGENTS.md block, optionally install hooks.",
+    usage: "ratchet sync [--check] [--install]",
+    flags: [
+      ["--check", "report drift and exit 1"],
+      ["--install", "add the OpenCode and git hooks"],
+    ],
+    examples: ["ratchet sync", "ratchet sync --check"],
+  },
+  install: {
+    summary: "Install Ratchet adapters and skills for harnesses.",
+    usage:
+      "ratchet install [--harness pi,claude,opencode,t3,codex] [--user|--project] [--all] [--dry-run] [--yes]",
+    flags: [
+      ["--harness <list>", "adapters to install; omit to prompt in a terminal"],
+      ["--user", "user-level locations only"],
+      ["--project", "project-level locations only"],
+      ["--all", "every detected harness"],
+      ["--dry-run", "print the plan without writing"],
+      ["--yes", "accept the plan non-interactively"],
+    ],
+    examples: ["ratchet install --harness claude,opencode --project --yes"],
+    notes: ["No scope flag updates every location that already carries the harness's Ratchet files."],
+  },
+  uninstall: {
+    summary: "Remove only the files Ratchet recorded installing.",
+    usage: "ratchet uninstall [--harness ...] [--user|--project] [--dry-run]",
+    flags: [
+      ["--harness <list>", "adapters to remove"],
+      ["--user|--project", "limit to one scope"],
+      ["--dry-run", "print the plan without removing"],
+    ],
+    examples: ["ratchet uninstall --harness claude --project"],
+  },
+  status: {
+    summary: "Resume view: contract facts, live contract ids, stranded run ids, and install state.",
+    usage: "ratchet status [--session <id>]",
+    flags: [["--session <id>", "resolve one session's contract"]],
+    examples: ["ratchet status", "ratchet status --session <id>"],
+    notes: [
+      "Prints goal, scope, verify command, remaining budget, every live contract id, and every stranded run id.",
+    ],
+  },
+  disable: {
+    summary: "Turn the guard off with a recorded reason.",
+    usage: 'ratchet disable --reason "..."',
+    flags: [["--reason \"...\"", "why the guard is off (required)"]],
+    examples: ['ratchet disable --reason "debugging a false denial"'],
+  },
+  enable: {
+    summary: "Turn the guard back on.",
+    usage: "ratchet enable",
+    examples: ["ratchet enable"],
+  },
+  help: {
+    summary: "Show general usage or help for one command.",
+    usage: "ratchet help [command [subcommand]]",
+    examples: ["ratchet help", "ratchet help task start", "ratchet status --help"],
+    notes: ["A command also answers --help: ratchet task start --help"],
+  },
+  version: {
+    summary: "Print the Ratchet version.",
+    usage: "ratchet version",
+    examples: ["ratchet version"],
+  },
+};
+
+const HELP_ALIASES = new Map([
+  ["start", "task start"],
+  ["bind", "task bind"],
+  ["escalate", "task escalate"],
+  ["rescope", "task rescope"],
+]);
+
+function helpKey(tokens) {
+  const first = tokens[0];
+  if (!first) return "";
+  if (first === "task") {
+    if (!tokens[1]) return "task";
+    return COMMAND_HELP[`task ${tokens[1]}`] ? `task ${tokens[1]}` : null;
+  }
+  if (first === "hook" && tokens[1] === "pre-commit") return "hook pre-commit";
+  if (COMMAND_HELP[first]) return first;
+  return HELP_ALIASES.get(first) ?? null;
+}
+
+function renderCommandHelp(key) {
+  const entry = COMMAND_HELP[key];
+  const lines = [`ratchet ${key} - ${entry.summary}`, "", "usage:", `  ${entry.usage}`];
+  if (entry.flags?.length) {
+    lines.push("", "flags:");
+    for (const [flag, description] of entry.flags) {
+      lines.push(`  ${flag.padEnd(18)} ${description}`);
+    }
+  }
+  if (entry.examples?.length) {
+    lines.push("", "examples:");
+    for (const example of entry.examples) lines.push(`  ${example}`);
+  }
+  if (entry.notes?.length) {
+    lines.push("", "notes:");
+    for (const note of entry.notes) lines.push(`  ${note}`);
+  }
+  return lines.join("\n");
+}
+
 function usage() {
   out(`ratchet - contract-enforced agent workflow
 
 usage:
+  ratchet help [command [subcommand]]        # per-command help, or this list
   ratchet init [--force]
   ratchet brief [--init] [--check] [--from <file>] [--force]  # requirements intake
   ratchet task start [--session <id>] [--user] --role coder --goal "..." --scope "src/**" [--scope "tests/**"] [--max-files N] [--max-writes N] [--verify "npm test"] [--require-brief] [--require-clean] [--pstack] [--bend] [--force]
@@ -2903,9 +3400,10 @@ usage:
 
 sessions: a contract is a thread boundary. --session binds it to one harness
 session; task bind attaches a worker session to the lead's contract. --force
-replaces the caller's own contract, never another session's. More than one
-session contract may share a checkout, but git still has one index per
-checkout: use one worktree per lead when file overlap is possible.
+replaces the caller's own contract, never another session's. A repo root allows
+one writer contract at a time; start a second writer in its own worktree.
+Read-only contracts may share a checkout. A user root keeps manual and session
+contracts coexisting.
 
 verify: a non-read-only contract needs a command that can fail. true, :, echo,
 printf, exit 0, and whitespace are refused. Read-only contracts are exempt.
@@ -2924,7 +3422,18 @@ if (args.has("version") || cmd === "version") {
   out(`ratchet ${pkg.version ?? "0.0.0"}`);
   process.exit(0);
 }
-if (args.has("help") || !cmd || cmd === "help") {
+if (args.has("help") || cmd === "help") {
+  const tokens = cmd === "help" ? args.positional : cmd ? [cmd, ...args.positional] : [];
+  const key = helpKey(tokens);
+  if (key === null) {
+    process.stderr.write(`unknown help topic: ${tokens.join(" ")}\nRun: ratchet help\n`);
+    process.exit(1);
+  }
+  if (key) out(renderCommandHelp(key));
+  else usage();
+  process.exit(0);
+}
+if (!cmd) {
   usage();
   process.exit(0);
 }
