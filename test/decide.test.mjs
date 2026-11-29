@@ -730,7 +730,7 @@ test("decide: hard-rule, sandbox and deploy fixes are actionable", (t) => {
   );
   assert.match(
     fixLine(sandbox),
-    /^install (bwrap|sandbox-exec), or set sandbox\.required false in \.ratchet\/config\.json$/,
+    /^install (bwrap(?: in WSL2)?|sandbox-exec), or set sandbox\.required false in \.ratchet\/config\.json$/,
   );
 
   const deployRoot = tempRepo(t);
