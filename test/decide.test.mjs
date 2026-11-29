@@ -475,3 +475,18 @@ test("decide: idle and inline denials use repo-fit, language-neutral examples", 
   assert.match(inline.reason, /probe script under the temp folder/);
   assert.doesNotMatch(inline.reason, /probe\.py/);
 });
+
+test("decide: a multi-line detail stays indented and a quoted command stays readable", (t) => {
+  const root = emptyRepo(t);
+  const idle = decide(root, event("write", { path: "lib/a.ts" }));
+  const lines = idle.reason.split("\n");
+  const firstDetail = lines.findIndex((line) => line.includes("No active task contract"));
+  assert.ok(firstDetail > 0);
+  for (const line of lines.slice(firstDetail)) {
+    assert.ok(line.startsWith("  "), `detail line is not indented: ${line}`);
+  }
+
+  const { root: scoped } = repo(t);
+  const inline = decide(scoped, event("bash", { command: 'node -e "console.log(1)"' }));
+  assert.match(inline.reason, /trigger: command 'node -e "console\.log\(1\)"'/);
+});
