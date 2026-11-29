@@ -20,6 +20,16 @@ function repo(t, auto = {}) {
   return root;
 }
 
+/** A repo that opted into auto but has no check a contract could run. */
+function noChecksRepo(t, auto = {}) {
+  const root = repo(t);
+  const config = loadConfig(root);
+  config.checks = [];
+  config.auto = { ...config.auto, ...auto };
+  saveConfig(root, config);
+  return root;
+}
+
 function prompt(root, text = "build a thing", session = "s-1") {
   return {
     type: "prompt.submit",
@@ -130,6 +140,102 @@ test("route: a read-only auto role may start while a writer is live", (t) => {
   assert.equal(reader.created, true);
   assert.equal(reader.contract.readOnly, true);
   assert.equal(reader.route.readOnly, true);
+});
+
+test("route: a deploy auto policy gets no write scope, so a write is refused", (t) => {
+  const root = repo(t);
+  const writer = routePrompt(root, prompt(root, "first", "s-1"));
+  assert.equal(writer.created, true);
+
+  const config = loadConfig(root);
+  config.auto = {
+    ...config.auto,
+    role: "deploy",
+    gates: [{ artifact: ".ratchet/plan.md", before: ["src/**"] }],
+  };
+  saveConfig(root, config);
+
+  const routed = routePrompt(root, prompt(root, "ship it", "s-2"));
+  assert.equal(routed.created, true);
+  assert.equal(routed.contract.role, "deploy");
+  assert.deepEqual(routed.contract.scope, []);
+  assert.deepEqual(routed.contract.gates, []);
+  const route = JSON.parse(fs.readFileSync(path.join(root, ".ratchet", "runs", routed.contract.id, "route.json"), "utf8"));
+  assert.deepEqual(route.policy.scope, []);
+
+  const write = run(root, ["hook"], JSON.stringify({
+    type: "tool.before",
+    harness: "test",
+    session_id: "s-2",
+    tool: "write",
+    input: { path: "src/foreign.ts" },
+    cwd: root,
+  }));
+  assert.equal(write.status, 2, write.stdout);
+  assert.match(write.stderr, /no write scope/);
+});
+
+test("route: an auto writer with no check is refused with the two ways out", (t) => {
+  const root = noChecksRepo(t);
+  const routed = routePrompt(root, prompt(root, "build a thing", "s-1"));
+
+  assert.equal(routed.created, false);
+  assert.equal(routed.contract, null);
+  assert.equal(routed.route, null);
+  assert.match(routed.reason, /no check that can fail/);
+  assert.match(routed.hint, /REFUSED: auto routing found no check that can fail/);
+  assert.match(routed.hint, /Add a check to \.ratchet\/config\.json/);
+  assert.match(routed.hint, /ratchet task start --role coder/);
+  assert.match(routed.hint, /--attest/);
+  assert.equal(fs.existsSync(path.join(root, ".ratchet", "runs")), false);
+  assert.equal(fs.existsSync(path.join(root, ".ratchet", "current")), false);
+});
+
+test("route: the prompt hook surfaces a missing check and leaves no writer", (t) => {
+  const root = noChecksRepo(t);
+  const first = run(root, ["hook"], JSON.stringify(prompt(root, "first", "s-1")));
+  assert.equal(first.status, 0, first.stderr);
+  const decision = JSON.parse(first.stdout);
+  assert.equal(decision.created, false);
+  assert.equal(decision.run, null);
+  assert.match(decision.context, /no check that can fail/);
+
+  const second = run(root, ["hook"], JSON.stringify(prompt(root, "second", "s-2")));
+  assert.equal(second.status, 0, second.stderr);
+  const other = JSON.parse(second.stdout);
+  assert.equal(other.created, false);
+  assert.match(other.context, /no check that can fail/);
+  assert.doesNotMatch(other.context, /already writing/);
+  assert.equal(fs.existsSync(path.join(root, ".ratchet", "runs")), false);
+});
+
+test("route: an auto policy whose check cannot fail is refused", (t) => {
+  const root = repo(t);
+  const config = loadConfig(root);
+  config.checks = [{ id: "check", cmd: "true" }];
+  saveConfig(root, config);
+
+  const routed = routePrompt(root, prompt(root));
+  assert.equal(routed.created, false);
+  assert.match(routed.hint, /a check that cannot fail: "true"/);
+});
+
+test("route: a deploy auto policy with no check is refused without an attestation", (t) => {
+  const root = noChecksRepo(t, { role: "deploy" });
+  const routed = routePrompt(root, prompt(root, "ship it", "s-1"));
+
+  assert.equal(routed.created, false);
+  assert.match(routed.hint, /A deploy contract needs a runnable check/);
+  assert.doesNotMatch(routed.hint, /--attest/);
+});
+
+test("route: a read-only auto policy needs no check, as in task start", (t) => {
+  const root = noChecksRepo(t, { role: "reviewer" });
+  const routed = routePrompt(root, prompt(root, "review the design", "s-1"));
+
+  assert.equal(routed.created, true);
+  assert.equal(routed.contract.readOnly, true);
+  assert.deepEqual(routed.contract.verify, []);
 });
 
 test("route: a user root keeps two session writers apart", (t) => {
