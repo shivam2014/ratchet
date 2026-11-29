@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { scopePaths } from "../lib/harnesses.mjs";
+import { scopePaths, planAdapterUpdates, updateAdapters } from "../lib/harnesses.mjs";
 
 const BIN = path.join(import.meta.dirname, "..", "bin", "ratchet.mjs");
 
@@ -137,4 +137,134 @@ test("doctor: reports a stale adapter copy with the scope command", (t) => {
     doctor.stdout,
     new RegExp(`STALE ${escapeRe(fs.realpathSync(project))}: run ratchet install --harness opencode --project`),
   );
+});
+
+const BUNDLED_OPENCODE = "// bundled ratchet adapter\nexport const version = 2;\n";
+const BUNDLED_PI = "// bundled pi ratchet extension\nexport const version = 2;\n";
+
+/** A checkout that ships adapters, so bundled hashes are real files. */
+function adapterRepo(t) {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "ratchet-adapter-repo-"));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const write = (relative, text) => {
+    const file = path.join(repo, relative);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text);
+  };
+  // Both OpenCode adapter versions ship the same bytes here, so a host probe
+  // choosing v1 or v2 cannot change what the test expects.
+  write("adapters/opencode/ratchet.js", BUNDLED_OPENCODE);
+  write("adapters/opencode/ratchet-v1.js", BUNDLED_OPENCODE);
+  write("adapters/pi/ratchet.ts", BUNDLED_PI);
+  write("skills/ratchet-mode/SKILL.md", "# ratchet mode\n");
+  return repo;
+}
+
+function writeStale(file, text = "// old ratchet adapter\n") {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, text);
+}
+
+/** Point every platform config dir at the fixture home, then restore. */
+function isolatedConfig(t, home) {
+  const keys = ["APPDATA", "CLAUDE_CONFIG_DIR", "CODEX_HOME"];
+  const saved = new Map(keys.map((key) => [key, process.env[key]]));
+  process.env.APPDATA = path.join(home, "AppData");
+  process.env.CLAUDE_CONFIG_DIR = path.join(home, ".claude");
+  process.env.CODEX_HOME = path.join(home, ".codex");
+  t.after(() => {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+}
+
+test("self-update: plans and updates every stale scope, then reports the paths", (t) => {
+  const { root, home } = fixture(t);
+  isolatedConfig(t, home);
+  const repo = adapterRepo(t);
+  const { user, project } = scopePaths("opencode", root, home);
+  writeStale(user);
+  writeStale(project);
+
+  const plan = planAdapterUpdates({ root, repoRoot: repo, home, names: ["opencode"] });
+  assert.deepEqual(plan.map((item) => item.scope), ["user", "project"]);
+  assert.ok(plan.every((item) => item.name === "opencode"));
+
+  const result = updateAdapters({ root, repoRoot: repo, home, names: ["opencode"] });
+  assert.deepEqual(result.skipped, []);
+  assert.ok(result.updated.some((item) => samePath(item.path, user)));
+  assert.ok(result.updated.some((item) => samePath(item.path, project)));
+  assert.equal(fs.readFileSync(user, "utf8"), BUNDLED_OPENCODE);
+  assert.equal(fs.readFileSync(project, "utf8"), BUNDLED_OPENCODE);
+  assert.match(result.warnings.join("\n"), /restart the app/);
+  assert.deepEqual(planAdapterUpdates({ root, repoRoot: repo, home, names: ["opencode"] }), []);
+});
+
+test("self-update: OpenCode and T3 Code share one path and one write", (t) => {
+  const { root, home, project } = fixture(t);
+  const repo = adapterRepo(t);
+  writeStale(project);
+
+  const plan = planAdapterUpdates({ root, repoRoot: repo, home });
+  assert.equal(plan.length, 1);
+  assert.equal(plan[0].name, "opencode");
+  assert.equal(plan[0].scope, "project");
+
+  const result = updateAdapters({ root, repoRoot: repo, home });
+  assert.equal(result.updated.length, 1);
+  assert.equal(fs.readFileSync(project, "utf8"), BUNDLED_OPENCODE);
+});
+
+test("self-update: pi updates the user and project extension", (t) => {
+  const { root, home } = fixture(t);
+  const repo = adapterRepo(t);
+  const user = path.join(home, ".pi", "agent", "extensions", "ratchet.ts");
+  const project = path.join(root, ".pi", "extensions", "ratchet.ts");
+  writeStale(user);
+  writeStale(project);
+
+  const plan = planAdapterUpdates({ root, repoRoot: repo, home, names: ["pi"] });
+  assert.deepEqual(plan.map((item) => item.scope), ["user", "project"]);
+
+  const result = updateAdapters({ root, repoRoot: repo, home, names: ["pi"] });
+  assert.equal(result.updated.length, 2);
+  assert.equal(fs.readFileSync(user, "utf8"), BUNDLED_PI);
+  assert.equal(fs.readFileSync(project, "utf8"), BUNDLED_PI);
+  assert.match(result.warnings.join("\n"), /restart the session/);
+});
+
+test("self-update: a foreign plugin is skipped until forced", (t) => {
+  const { root, home, project } = fixture(t);
+  const repo = adapterRepo(t);
+  writeStale(project, "// hand-written plugin\n");
+
+  const blocked = updateAdapters({ root, repoRoot: repo, home, names: ["opencode"] });
+  assert.equal(blocked.updated.length, 0);
+  assert.equal(blocked.skipped.length, 1);
+  assert.equal(fs.readFileSync(project, "utf8"), "// hand-written plugin\n");
+  assert.match(blocked.actions.join("\n"), /foreign file/);
+
+  const forced = updateAdapters({ root, repoRoot: repo, home, names: ["opencode"], force: true });
+  assert.equal(forced.updated.length, 1);
+  assert.equal(fs.readFileSync(project, "utf8"), BUNDLED_OPENCODE);
+});
+
+test("self-update: merged settings files are never adapter copies", (t) => {
+  const { root, home } = fixture(t);
+  isolatedConfig(t, home);
+  const repo = adapterRepo(t);
+  const settings = scopePaths("claude", root, home).user;
+  writeStale(
+    settings,
+    JSON.stringify({
+      hooks: {
+        UserPromptSubmit: [{ hooks: [{ type: "command", command: "node ratchet hook" }] }],
+      },
+    }),
+  );
+
+  assert.deepEqual(planAdapterUpdates({ root, repoRoot: repo, home, names: ["claude"] }), []);
+  assert.deepEqual(updateAdapters({ root, repoRoot: repo, home, names: ["claude"] }).updated, []);
 });
