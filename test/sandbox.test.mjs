@@ -555,7 +555,7 @@ test("cli: ratchet sandbox runs a command through the live contract profile", { 
 
   const status = spawnSync(process.execPath, [BIN, "status"], { cwd: root, encoding: "utf8" });
   // Status reports what the run recorded, not what the host could support.
-  assert.match(status.stdout, /sandbox: off \(write fence disabled in \.ratchet\/config\.json\)/);
+  assert.match(status.stdout, /sandbox: off \(write fence not enabled/);
 
   const configFile = path.join(root, ".ratchet", "config.json");
   const config = JSON.parse(fs.readFileSync(configFile, "utf8"));

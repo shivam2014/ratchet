@@ -163,8 +163,20 @@ test("sandbox status: an advisory decision says off, not on", (t) => {
   );
 });
 
-test("sandbox status: a disabled fence is off even before any bash call", (t) => {
+test("sandbox status: an absent fence is off even before any bash call", (t) => {
   const dir = repo(t);
+  start(dir);
+  assert.equal(
+    sandboxLine(dir),
+    "off (write fence not enabled; set sandbox.enabled true to fence bash)",
+  );
+});
+
+test("sandbox status: an explicitly disabled fence says disabled", (t) => {
+  const dir = repo(t);
+  const config = JSON.parse(fs.readFileSync(configFile(dir), "utf8"));
+  config.sandbox = { enabled: false, required: false };
+  fs.writeFileSync(configFile(dir), `${JSON.stringify(config, null, 2)}\n`);
   start(dir);
   assert.equal(sandboxLine(dir), "off (write fence disabled in .ratchet/config.json)");
 });

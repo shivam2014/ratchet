@@ -2661,7 +2661,8 @@ function checksText(checks) {
  */
 function sandboxStatusText(root, contract) {
   const detected = detectSandbox();
-  const enabled = loadConfig(root)?.sandbox?.enabled === true;
+  const sandbox = loadConfig(root)?.sandbox ?? null;
+  const enabled = sandbox?.enabled === true;
   const events = contract ? readJsonl(eventsPath(root, contract.id)) : [];
   const summary = summarizeSandboxEvidence(events);
   const available = detected.backend
@@ -2674,7 +2675,11 @@ function sandboxStatusText(root, contract) {
     const advisory = summary.advisory ? `; ${summary.advisory} bash call(s) advisory` : "";
     return `on (${summary.mechanism ?? "write fence"} fenced ${summary.fenced} bash call(s)${advisory})`;
   }
-  if (!enabled) return "off (write fence disabled in .ratchet/config.json)";
+  if (!enabled) {
+    return sandbox && sandbox.enabled === false
+      ? "off (write fence disabled in .ratchet/config.json)"
+      : "off (write fence not enabled; set sandbox.enabled true to fence bash)";
+  }
   if (summary.state === "off") {
     if (summary.advisory) {
       const backend = summary.backend ? `${summary.backend} was available` : "no backend was recorded";
