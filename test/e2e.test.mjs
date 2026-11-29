@@ -602,7 +602,7 @@ test("e2e: a space-separated scope is rejected with guidance", () => {
   assert.match(start.stderr, /commas/);
 });
 
-test("e2e: status shows the contract age and stranded runs", () => {
+test("e2e: status shows the contract age, facts, and stranded run ids", () => {
   const dir = session();
   assert.equal(ratchet(dir, ["init"]).status, 0);
   const start = (goal) =>
@@ -613,7 +613,9 @@ test("e2e: status shows the contract age and stranded runs", () => {
       "--scope", "src/**",
       "--verify", 'node -e "process.exit(0)"',
     ]);
-  assert.equal(start("first").status, 0);
+  const first = start("first");
+  assert.equal(first.status, 0, first.stderr);
+  const firstId = fs.readFileSync(path.join(dir, ".ratchet", "current"), "utf8").trim();
 
   // Drop the pointer without closing the run: it becomes stranded.
   fs.rmSync(path.join(dir, ".ratchet", "current"), { force: true });
@@ -622,7 +624,11 @@ test("e2e: status shows the contract age and stranded runs", () => {
   const status = ratchet(dir, ["status"]);
   assert.equal(status.status, 0, status.stderr);
   assert.match(status.stdout, /started: .*\((just started|\d+[mhd] )/);
-  assert.match(status.stdout, /stranded: 1/);
+  assert.match(status.stdout, /goal:\s+second/);
+  assert.match(status.stdout, /scope:\s+src\/\*\*/);
+  assert.match(status.stdout, /verify:\s+node -e "process\.exit\(0\)"/);
+  assert.match(status.stdout, /remaining:\s+\d+ files, \d+ writes/);
+  assert.match(status.stdout, new RegExp(`stranded: 1 open run\\(s\\)[\\s\\S]*${firstId}`));
   assert.match(status.stdout, /ratchet abandon --run/);
 });
 
