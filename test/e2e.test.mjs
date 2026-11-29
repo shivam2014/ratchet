@@ -623,7 +623,7 @@ test("e2e: status shows the contract age, facts, and stranded run ids", () => {
 
   const status = ratchet(dir, ["status"]);
   assert.equal(status.status, 0, status.stderr);
-  assert.match(status.stdout, /started: .*\((just started|\d+[mhd] )/);
+  assert.match(status.stdout, /started: .*\((just now|\d+[mhd] )/);
   assert.match(status.stdout, /goal:\s+second/);
   assert.match(status.stdout, /scope:\s+src\/\*\*/);
   assert.match(status.stdout, /verify:\s+node -e "process\.exit\(0\)"/);

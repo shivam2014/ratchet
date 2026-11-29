@@ -192,7 +192,7 @@ A contract can be bound to one harness session, making "one contract per thread"
 ratchet task start --session <lead-id> --role coder --goal "add retry" --scope "src/upload/**"
 ```
 
-Without `--session` the contract stays manual and `.ratchet/current` is the fallback, as before. With `--session`, the guard and the CLI resolve the contract by session, and more than one session-bound contract may be live in one checkout. A manual contract still keeps the old one-at-a-time rule: it refuses a second start, and it blocks a session start until it is finished or closed.
+Without `--session` the contract stays manual and `.ratchet/current` is the fallback. With `--session`, the guard and the CLI resolve the contract by session. A repo root allows one writer contract at a time: a second writer is refused before any state changes, and the refusal names a sibling worktree. A read-only contract, or a deploy contract, may coexist with a writer because neither claims the staging area. A manual writer still blocks a session writer until it is finished or closed.
 
 A worker session inherits the lead's boundary instead of starting a second contract:
 
@@ -204,7 +204,9 @@ ratchet task bind --session <child-id> --lead <lead-session-id>
 
 The alias is stored in the contract (`aliases`). `ratchet check`, `ratchet done`, `ratchet task status`, `ratchet status`, and `ratchet digest --thread` accept `--session`. A worker can check the lead's contract, but only the lead session can close or amend it. A write from an unbound session in the same checkout is denied with the exact `task bind` command, and concurrent binds are serialized so five delegates cannot erase each other's alias.
 
-**The checkout is still shared.** Two live contracts share one git index and one working tree, so file conflicts are possible even when scopes differ. `ratchet status` lists every live contract and warns. Use one worktree per lead when two threads can touch the same files. A worktree inherits its main checkout's policy (checks, gates) with `ratchet init`, but owns its contract state:
+**A repo root has one writer.** The first writer owns the git index and the working tree. A second writer is refused before its contract is written, and the refusal includes a `git worktree add` command for a concrete sibling path. `ratchet status` lists every live contract by id and says whether the root is a checkout or a user root. A user root keeps the shared model: a manual contract and session contracts may be live together, each fenced by its own scope.
+
+A worktree inherits its main checkout's policy (checks, gates) with `ratchet init`, but owns its contract state:
 
 ```bash
 git worktree add ../repo-feature -b feature
@@ -317,7 +319,7 @@ For Bash calls the adapter resolves the repo from the command's `cd` target firs
 
 T3 Code subagents share the plugin and their thread directory. The subagent call itself is checked as `delegate.before`, so the brief must carry goal, walls, verify, and open questions before the child starts. After that, a delegate works under the lead's contract only after `ratchet task bind --session <child-id>`; until then the denial names the lead and the exact bind command. Five concurrent binds are serialized by a state lock.
 
-In a repo with `.ratchet/config.json`, a write with no live contract is denied, not waved through; read-only commands (`git status`, `grep`) and `ratchet task start` remain allowed so the gate can be armed. Interpreter payloads — `python3 - <<EOF`, `node <<EOF`, `bun -e`, `sh -s`, `node -e`, `perl -e` — are denied even when the body names an in-scope path, because the guard cannot see the rest of it; put the code in `/tmp/probe.py` for a read-only probe, or in a file inside the scope for task code.
+In a repo with `.ratchet/config.json`, a write with no live contract is denied, not waved through; read-only commands (`git status`, `grep`) and `ratchet task start` remain allowed so the gate can be armed. Interpreter payloads — `python3 - <<EOF`, `node <<EOF`, `bun -e`, `sh -s`, `node -e`, `perl -e` — are denied even when the body names an in-scope path, because the guard cannot see the rest of it; write a probe script under the temp folder for a read-only probe, or put the code in a file inside the scope for task code.
 
 `ratchet done` certifies only what it can audit. In a git root it diffs the tree against the contract's base and refuses changed paths outside scope. It also compares each changed path with a write the guard named or an amendment: one observed file does not cover a second, unobserved one. A bash command that names its files — `perl -pi`, `sed -i`, `rm`, a redirect — counts as observed from those paths. A script (`node fixture.mjs`, `npm run build`) is not: `done` names the scripts that ran and still requires `ratchet done --allow-unobserved "why"`; the exception records the paths and the commands in `result.json`. In a non-git root it refuses when the guard observed no writes, because observation is the only evidence there. A contract started after the edits cannot certify them silently. Attribution is not prevention: a script can still overwrite a file mid-run, so enable the sandbox fence (`sandbox.enabled`, optionally `required`) when that matters.
 
