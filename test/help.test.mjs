@@ -15,6 +15,10 @@ test("help: no topic still prints the full command list", () => {
   assert.match(result.stdout, /ratchet task start/);
   assert.match(result.stdout, /ratchet status/);
   assert.match(result.stdout, /ratchet install/);
+  assert.match(result.stdout, /ratchet merge/);
+  assert.match(result.stdout, /ratchet review/);
+  assert.match(result.stdout, /ratchet history/);
+  assert.match(result.stdout, /ratchet update/);
 });
 
 test("help: task start --help answers that subcommand only", () => {
@@ -66,4 +70,19 @@ test("help: an unknown topic refuses and points at the general list", () => {
   assert.equal(result.status, 1);
   assert.match(result.stderr, /unknown help topic: no-such-command/);
   assert.match(result.stderr, /ratchet help/);
+});
+
+test("help: merge, review, history, and update name their flags", () => {
+  const topics = [
+    ["merge", [/--branch/, /--review-by/, /--verdict/, /--dry-run/]],
+    ["review", [/--work/, /--reviewer/, /--verdict/, /--reason/, /--overwrite/]],
+    ["history", [/--apply/, /--max-age-days/, /--max-bytes/, /--keep-done/]],
+    ["update", [/--dry-run/, /--force/]],
+  ];
+  for (const [topic, flags] of topics) {
+    const result = help(["help", topic]);
+    assert.equal(result.status, 0, `${topic}: ${result.stderr}`);
+    assert.match(result.stdout, new RegExp(`ratchet ${topic} -`));
+    for (const flag of flags) assert.match(result.stdout, flag, `${topic} should name ${flag}`);
+  }
 });

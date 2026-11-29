@@ -66,6 +66,9 @@ import { rootForEvent, repoBoundary, isUserRoot } from "../lib/roots.mjs";
 import { matchesAny } from "../lib/glob.mjs";
 import { auditRules } from "../lib/rules.mjs";
 import { syncAgents } from "../lib/agents-md.mjs";
+import { fastForwardMerge, inspectMerge, mergeRecordPath } from "../lib/merge.mjs";
+import { recordReview } from "../lib/review.mjs";
+import { applyHistory } from "../lib/history.mjs";
 import {
   ORDER,
   LABEL,
@@ -75,6 +78,8 @@ import {
   detectedScopes,
   installHarness,
   isCurrentAdapter,
+  planAdapterUpdates,
+  updateAdapters,
   scopePaths,
   uninstallHarness,
   loadManifest,
@@ -89,7 +94,7 @@ import { codexHome, findRatchetHooks, hookTrustHash, readTrustHash } from "../li
 const BOOLEAN = new Set([
   "force", "read-only", "json", "check", "install", "all", "help", "version",
   "user", "project", "yes", "dry-run", "global", "pstack", "bend", "require-clean",
-  "require-brief", "brief", "init",
+  "require-brief", "brief", "init", "apply", "overwrite",
 ]);
 
 
@@ -2979,6 +2984,293 @@ function commandArch(args) {
   out("boundary: pass (declared import edges only, not design quality)");
 }
 
+/** Byte sizes for the retention report, in the module's own units. */
+function humanBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MiB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(1)} KiB`;
+  return `${n} bytes`;
+}
+
+/** The optional inline review a merge record can carry. */
+function mergeReview(args) {
+  const by = flagValue(args, "review-by");
+  const verdict = flagValue(args, "verdict");
+  const note = flagValue(args, "note");
+  const ref = flagValue(args, "review-ref");
+  if (!by && !verdict && !note && !ref) return undefined;
+  return {
+    ...(by ? { by } : {}),
+    ...(verdict ? { verdict } : {}),
+    ...(note ? { note } : {}),
+    ...(ref ? { ref } : {}),
+  };
+}
+
+/** Every reason a merge was refused, in one refusal. */
+function mergeRefusal(plan) {
+  const lines = [
+    `REFUSED: cannot merge "${plan.branch || "(no branch)"}" into ${plan.onto || "(detached HEAD)"}`,
+    ...plan.errors.map((problem) => `  ${problem}`),
+  ];
+  if (plan.dirty.length) {
+    lines.push("changed paths:", ...plan.dirty.slice(0, 20).map((p) => `  ${p}`));
+  }
+  if (plan.outside.length) {
+    lines.push(
+      "outside the contract scope:",
+      ...plan.outside.slice(0, 20).map((p) => `  ${p}`),
+      'Widen the contract on the record: ratchet task rescope --add "<glob>" --reason "..."',
+    );
+  }
+  lines.push("Nothing was merged.");
+  return lines.join("\n");
+}
+
+function renderMergePlan(plan, recordPath) {
+  out(`MERGE  ${plan.branch} -> ${plan.onto}`);
+  out(`from:    ${shortHash(plan.from)}`);
+  out(`to:      ${shortHash(plan.to)}`);
+  out(`paths:   ${plan.paths.length} incoming`);
+  for (const p of plan.paths.slice(0, 20)) out(`  ${p}`);
+  if (plan.paths.length > 20) out(`  ... ${plan.paths.length - 20} more`);
+  if (plan.review) out(`review:  ${plan.review.by}  ${plan.review.verdict}`);
+  out(`record:  ${recordPath}`);
+}
+
+/**
+ * Fast-forward the current branch from another branch. The live contract's
+ * scope is the gate: every incoming path must be inside it, and the tree must
+ * be clean. `--dry-run` runs the same inspection and changes nothing.
+ */
+function commandMerge(args) {
+  const root = findRoot(process.cwd());
+  const contract = requireContract(root, flagValue(args, "session"));
+  const branch = flagValue(args, "branch");
+  if (!branch) fail('merge needs --branch <name>. Example: ratchet merge --branch feature --dry-run');
+  const dryRun = args.has("dry-run");
+  const review = mergeReview(args);
+  const options = { branch, contract, review };
+  const recordPath = mergeRecordPath(root, contract);
+
+  const plan = inspectMerge(root, options);
+  if (!plan.ok) {
+    if (args.has("json")) {
+      out(JSON.stringify({ dryRun, ...plan, recordPath }, null, 2));
+      process.exit(1);
+    }
+    fail(mergeRefusal(plan));
+  }
+  if (!args.has("json")) renderMergePlan(plan, repoRel(root, recordPath));
+  if (dryRun) {
+    if (args.has("json")) {
+      out(JSON.stringify({ dryRun: true, merged: false, head: null, ...plan, recordPath }, null, 2));
+    } else {
+      out("dry run: HEAD is unchanged.");
+    }
+    return;
+  }
+
+  const result = fastForwardMerge(root, { ...options, recordPath });
+  if (args.has("json")) {
+    out(JSON.stringify({ dryRun: false, ...result }, null, 2));
+    process.exit(result.ok ? 0 : 1);
+  }
+  if (!result.ok) fail(mergeRefusal(result));
+  if (result.merged) out(`merged:  HEAD is now ${shortHash(result.head)}`);
+  else out("already up to date: nothing to merge.");
+}
+
+/**
+ * Record an independent reviewer run's verdict beside the reviewer's contract.
+ * The module owns the trust checks; the CLI only loads the two runs and prints
+ * every problem at once. A "fail" verdict is a valid record.
+ */
+function commandReview(args) {
+  const root = findRoot(process.cwd());
+  const workId = flagValue(args, "work");
+  const reviewerId = flagValue(args, "reviewer");
+  if (!workId) fail('review needs --work <run-id>. List runs with: ratchet history');
+  if (!reviewerId) {
+    fail('review needs --reviewer <run-id>: the read-only contract that did the review');
+  }
+  const work = loadRun(root, workId);
+  if (!work) fail(`no run ${workId}. List runs with: ratchet history`);
+  const reviewer = loadRun(root, reviewerId);
+  if (!reviewer) fail(`no run ${reviewerId}. List runs with: ratchet history`);
+
+  const result = recordReview(root, {
+    work,
+    reviewer,
+    verdict: flagValue(args, "verdict"),
+    reason: flagValue(args, "reason"),
+    approachHash: flagValue(args, "approach-hash"),
+    overwrite: args.has("overwrite"),
+  });
+  if (args.has("json")) {
+    out(JSON.stringify(result, null, 2));
+    process.exit(result.ok ? 0 : 1);
+  }
+  if (!result.ok) {
+    fail(
+      [
+        "REFUSED: cannot record the review",
+        ...result.problems.map((problem) => `  ${problem}`),
+        "A review is evidence only when the reviewer could not have written the work.",
+      ].join("\n"),
+    );
+  }
+  const record = result.record;
+  out(`REVIEW  ${record.reviewer.run}`);
+  out(`work:     ${record.work.run}`);
+  out(`verdict:  ${record.verdict}`);
+  out(`reason:   ${record.reason}`);
+  out(`head:     ${shortHash(record.head)}`);
+  if (record.approachHash) out(`approach: ${record.approachHash}`);
+  out(`record:   ${repoRel(root, result.path)}`);
+}
+
+function historyNumber(args, flag, min = 0) {
+  const raw = args.one(flag);
+  if (raw === undefined) return undefined;
+  if (raw === true) fail(`--${flag} must be a whole number >= ${min}`);
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < min) {
+    fail(`--${flag} must be a whole number >= ${min}`);
+  }
+  return value;
+}
+
+/** Only the flags the caller passed move the policy; the module keeps the rest. */
+function historyPolicy(args) {
+  const policy = {};
+  const maxAgeDays = historyNumber(args, "max-age-days");
+  if (maxAgeDays !== undefined) policy.maxAgeDays = maxAgeDays;
+  const maxBytes = historyNumber(args, "max-bytes");
+  if (maxBytes !== undefined) policy.maxBytes = maxBytes;
+  const keepDone = historyNumber(args, "keep-done", 1);
+  if (keepDone !== undefined) policy.keepDone = keepDone;
+  return policy;
+}
+
+/**
+ * Retention for `.ratchet/runs`. Planning is read-only and is the default;
+ * `--apply` is the only way to delete an old run or compact an event log.
+ */
+function commandHistory(args) {
+  const root = findRoot(process.cwd());
+  if (!fs.existsSync(stateDir(root))) fail("No .ratchet directory. Run: ratchet init");
+  const apply = args.has("apply");
+  let result;
+  try {
+    result = applyHistory(root, { apply, policy: historyPolicy(args) });
+  } catch (err) {
+    fail(`history: ${err.message}`);
+  }
+  if (args.has("json")) {
+    out(JSON.stringify(result, null, 2));
+    return;
+  }
+
+  const removes = result.actions.filter((action) => action.action === "remove").length;
+  const compacts = result.actions.filter((action) => action.action === "compact").length;
+  out(`HISTORY  ${result.root}`);
+  out(
+    `runs:     ${result.totals.runs}  (${result.totals.finished} finished, ${result.totals.open} open)  ` +
+      humanBytes(result.totals.bytes),
+  );
+  out(
+    `policy:   age ${result.policy.maxAgeDays === null ? "none" : `${result.policy.maxAgeDays} day(s)`}, ` +
+      `bytes ${result.policy.maxBytes === null ? "none" : humanBytes(result.policy.maxBytes)}, ` +
+      `keep-done ${result.policy.keepDone}`,
+  );
+  if (!result.actions.length) {
+    out("plan:     nothing to do");
+  } else {
+    out(
+      `plan:     ${removes} remove, ${compacts} compact  (${humanBytes(result.estimatedBytes)} reclaimable)`,
+    );
+    for (const action of result.actions) {
+      out(`  ${action.action.padEnd(7)} ${action.run}  ${action.reason}`);
+    }
+  }
+  if (result.budget.limit !== null) {
+    out(
+      `budget:   ${humanBytes(result.budget.estimatedBytes)} finished bytes retained, ` +
+        `limit ${humanBytes(result.budget.limit)}` +
+        (result.budget.overBudget ? `, over by ${humanBytes(result.budget.residualBytes)}` : ""),
+    );
+  }
+  if (result.protected.length) {
+    out(`protected: ${result.protected.length} run(s)`);
+    for (const item of result.protected.slice(0, 10)) out(`  ${item.run}  ${item.reason}`);
+    if (result.protected.length > 10) out(`  ... ${result.protected.length - 10} more`);
+  }
+  if (!apply) {
+    out("dry run: nothing changed. Apply with: ratchet history --apply");
+    return;
+  }
+  if (!result.outcomes.length) {
+    out("outcomes: none");
+    return;
+  }
+  out("outcomes:");
+  for (const outcome of result.outcomes) {
+    out(`  ${outcome.status.padEnd(7)} ${outcome.action.padEnd(7)} ${outcome.run}  ${outcome.reason}`);
+  }
+  out(
+    `record:   ${repoRel(root, result.record.file)}  ` +
+      `(${result.record.recorded} new, ${result.record.entries} total)`,
+  );
+}
+
+/**
+ * Bring stale installed adapter copies up to the bundled files. The default is
+ * to act, like install and uninstall; `--dry-run` prints the plan and writes
+ * nothing. The restart warning is the module's, not the CLI's.
+ */
+function commandUpdate(args) {
+  const root = findRoot(process.cwd());
+  const repoRoot = path.join(import.meta.dirname, "..");
+  const dryRun = args.has("dry-run");
+  const plan = planAdapterUpdates({ root, repoRoot });
+
+  if (dryRun) {
+    if (args.has("json")) {
+      out(JSON.stringify({ dryRun: true, plan, updated: [], skipped: [], actions: [], warnings: [] }, null, 2));
+      return;
+    }
+    if (!plan.length) {
+      out("UPDATE  adapters: none stale");
+      return;
+    }
+    out(`UPDATE  ${plan.length} stale adapter(s)`);
+    for (const item of plan) out(`  ${item.name.padEnd(9)} ${item.scope.padEnd(8)} ${item.path}`);
+    out("dry run: nothing written. Apply with: ratchet update");
+    return;
+  }
+
+  const result = updateAdapters({ root, repoRoot, force: args.has("force") });
+  if (args.has("json")) {
+    out(JSON.stringify({ dryRun: false, ...result }, null, 2));
+    return;
+  }
+  if (!result.plan.length) {
+    out("UPDATE  adapters: none stale");
+    return;
+  }
+  out(`UPDATE  ${result.plan.length} stale adapter(s)`);
+  for (const item of result.updated) {
+    out(`  updated  ${item.name.padEnd(9)} ${item.scope.padEnd(8)} ${item.path}`);
+  }
+  for (const item of result.skipped) {
+    out(`  skipped  ${item.name.padEnd(9)} ${item.scope.padEnd(8)} ${item.path}`);
+  }
+  for (const warning of result.warnings) out(`WARN  ${warning}`);
+  if (!result.updated.length) out("updated: none; every path was refused (see above)");
+  else out(`updated: ${result.updated.length}  skipped: ${result.skipped.length}`);
+}
+
 /**
  * Per-command help. `ratchet help <command>` and `<command> --help` answer the
  * question asked instead of dumping every command into the terminal.
@@ -3143,6 +3435,83 @@ const COMMAND_HELP = {
     flags: [["--json", "machine-readable output"]],
     examples: ["ratchet arch"],
     notes: ["Not a design review: it enforces only architecture rules in .ratchet/config.json."],
+  },
+  merge: {
+    summary: "Fast-forward the current branch when every incoming path is in scope.",
+    usage:
+      'ratchet merge [--session <id>] --branch <name> [--review-by <name> --verdict approved|changes-requested [--note "..."] [--review-ref "..."]] [--dry-run] [--json]',
+    flags: [
+      ["--branch <name>", "local or remote branch to fast-forward from (required)"],
+      ["--session <id>", "resolve the live contract by session instead of the current pointer"],
+      ["--review-by <name>", "attach an inline review to the provenance record"],
+      ["--verdict <v>", "approved or changes-requested; changes-requested refuses the merge"],
+      ["--note \"...\"", "review note, stored in the record"],
+      ["--review-ref \"...\"", "review reference (URL, commit, or report)"],
+      ["--dry-run", "print the plan and leave HEAD untouched"],
+      ["--json", "machine-readable output"],
+    ],
+    examples: [
+      "ratchet merge --branch feature --dry-run",
+      'ratchet merge --branch feature --review-by "Ada" --verdict approved',
+    ],
+    notes: [
+      "The working tree must be clean, the branch must fast-forward, and every incoming path must be inside the live contract scope.",
+      "On success the record is written to .ratchet/runs/<id>/merge.json. A refused merge changes nothing.",
+    ],
+  },
+  review: {
+    summary: "Record an independent reviewer run's verdict beside the reviewer's contract.",
+    usage:
+      'ratchet review --work <run-id> --reviewer <run-id> --verdict pass|fail --reason "..." [--approach-hash <hash>] [--overwrite] [--json]',
+    flags: [
+      ["--work <run-id>", "the run whose work was reviewed (required)"],
+      ["--reviewer <run-id>", "the read-only reviewer contract (required)"],
+      ["--verdict pass|fail", "the decision; a fail is a valid record"],
+      ["--reason \"...\"", "why the verdict was reached (required)"],
+      ["--approach-hash <hash>", "optional pointer to the approach that was reviewed"],
+      ["--overwrite", "replace an existing review.json for the reviewer run"],
+      ["--json", "machine-readable output"],
+    ],
+    examples: [
+      'ratchet review --work <work-run> --reviewer <reviewer-run> --verdict pass --reason "read every changed file"',
+    ],
+    notes: [
+      "The reviewer must be a read-only contract at the reviewed head, with a different session from the work run.",
+      "Every problem is printed in one refusal; the record lands in .ratchet/runs/<reviewer>/review.json.",
+    ],
+  },
+  history: {
+    summary: "Plan or apply retention for finished runs.",
+    usage: "ratchet history [--apply] [--max-age-days N] [--max-bytes N] [--keep-done N] [--json]",
+    flags: [
+      ["--apply", "delete aged-out runs and compact old event logs (default is a dry run)"],
+      ["--max-age-days N", "delete finished runs older than N days (default: no age limit)"],
+      ["--max-bytes N", "byte budget for retained history in bytes (default: 10 MiB)"],
+      ["--keep-done N", "keep the N newest done runs (default: 1)"],
+      ["--json", "machine-readable plan and outcomes"],
+    ],
+    examples: [
+      "ratchet history",
+      "ratchet history --max-age-days 30 --max-bytes 5000000 --apply",
+    ],
+    notes: [
+      "An unfinished run, the run named by .ratchet/current, and the newest done run are never touched.",
+      "Each applied action is recorded in .ratchet/history.json.",
+    ],
+  },
+  update: {
+    summary: "Bring stale installed adapter copies up to the bundled files.",
+    usage: "ratchet update [--dry-run] [--force] [--json]",
+    flags: [
+      ["--dry-run", "print the plan without writing"],
+      ["--force", "replace a copy that does not look like a Ratchet file"],
+      ["--json", "machine-readable plan and results"],
+    ],
+    examples: ["ratchet update --dry-run", "ratchet update"],
+    notes: [
+      "Acts by default, like install and uninstall; --dry-run is the preview.",
+      "Restart the harness session after an update so it loads the new adapter.",
+    ],
   },
   prompt: {
     summary: "Render the contract brief for a system prompt.",
@@ -3394,6 +3763,10 @@ usage:
   ratchet sync [--check] [--install]
   ratchet install [--harness pi,claude,opencode,t3,codex] [--user|--project] [--all] [--dry-run] [--yes]
   ratchet uninstall [--harness ...] [--dry-run]
+  ratchet update [--dry-run] [--force] [--json]  # bring stale installed adapter copies up to date
+  ratchet merge --branch <name> [--dry-run] [--json]  # fast-forward only when every incoming path is in the contract scope
+  ratchet review --work <run> --reviewer <run> --verdict pass|fail --reason "..." [--overwrite] [--json]
+  ratchet history [--apply] [--max-age-days N] [--max-bytes N] [--keep-done N] [--json]  # retention plan; --apply acts
   ratchet status [--session <id>]
   ratchet disable --reason "..."
   ratchet enable
@@ -3465,6 +3838,18 @@ switch (cmd) {
     break;
   case "arch":
     commandArch(args);
+    break;
+  case "merge":
+    commandMerge(args);
+    break;
+  case "review":
+    commandReview(args);
+    break;
+  case "history":
+    commandHistory(args);
+    break;
+  case "update":
+    commandUpdate(args);
     break;
   case "guard":
     commandGuard(args);

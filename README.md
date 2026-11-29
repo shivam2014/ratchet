@@ -343,6 +343,7 @@ Pin the deploy run in the verify command. A bare `gh run watch` attaches to the 
 | `ratchet brief` | Requirements intake: `--init` writes the template, `--check` validates it, `--from <file>` renders JSON or Markdown answers; no flags prompts only on a terminal |
 | `ratchet install` | Install adapters and skills for one or more harnesses |
 | `ratchet uninstall` | Remove only the files Ratchet recorded |
+| `ratchet update` | Bring every stale installed adapter copy up to the bundled file; acts by default like install, `--dry-run` prints the plan, `--force` replaces a foreign copy, restart the harness afterwards. Example: `ratchet update --dry-run` |
 | `ratchet status` | Show the contract (optionally `--session`), its age, every live contract in the checkout, stranded runs, installed harnesses, and enabled/disabled state |
 | `ratchet disable` / `enable` | Kill switch for the guard, with a recorded reason |
 | `ratchet task start` | Write a contract and make it current; `--session <id>` binds it to a thread; `--user` roots a narrow setup contract at `$HOME`; `--role deploy` allows `git push` from a clean tree with no write scope; `--require-brief` locks a valid `.ratchet/requirements.md`; `--pstack` gates source behind the plan and sketch artifacts; `--bend` gates Bend code behind `LAWS.bend`; `--force` replaces a live contract the caller owns and marks it abandoned |
@@ -360,6 +361,9 @@ Pin the deploy run in the verify command. A bare `gh run watch` attaches to the 
 | `ratchet digest` | Global view across recent runs: done/open, checks, guard wiring, scope, worker fixes, decisions, exceptions; `--thread <session-or-alias>` scopes it; `--root <path>` is repeatable; `--ci` adds the current run's cached CI status; exits 1 when a fix or decision is outstanding |
 | `ratchet ci` | On-demand CI status for a run's commit (or `HEAD`) through an authenticated `gh`; cached per commit; `unknown` is not fatal |
 | `ratchet arch` | Check declared import boundaries and cycles; not a design review |
+| `ratchet merge` | Fast-forward the current branch from `--branch <name>` only when the tree is clean and every incoming path is in the live contract scope; `--review-by`/`--verdict`/`--note`/`--review-ref` attach an inline review; `--dry-run` prints the plan and leaves HEAD alone; writes `merge.json` beside the run. Example: `ratchet merge --branch feature --dry-run` |
+| `ratchet review` | Record an independent reviewer run's verdict (`--work`, `--reviewer`, `--verdict pass or fail`, `--reason`, optional `--approach-hash`); a fail is a valid record; `--overwrite` replaces an existing `review.json`. Example: `ratchet review --work <run> --reviewer <run> --verdict pass --reason "read the diff"` |
+| `ratchet history` | Retention for `.ratchet/runs`: delete finished runs older than `--max-age-days`, compact old event logs under `--max-bytes`, keep the newest `--keep-done`; dry run by default, `--apply` acts and records in `.ratchet/history.json`. Example: `ratchet history --max-age-days 30 --apply` |
 | `ratchet done` | Refuse without passing evidence; write `result.json`; `--session <id>` closes that thread's contract even when `current` names another |
 | `ratchet amend` | Re-baseline the locked check surface (`--brief` for the requirements brief) for the lead's contract; `--session <id>`; `--reason` is required and recorded |
 | `ratchet abandon` | Close the live contract, a session's contract (`--session <id>`), or a stranded one (`--run <id>`); `--reason` is required and recorded |
@@ -370,7 +374,7 @@ Pin the deploy run in the verify command. A bare `gh run watch` attaches to the 
 
 ## Evidence
 
-- **479 deterministic unit and CLI tests**, no network. On non-Windows hosts 478 pass and 1 Windows-only check is skipped; on Windows the same case runs. `npm test`
+- **645 deterministic unit and CLI tests**, no network. On non-Windows hosts 644 pass and 1 Windows-only check is skipped; on Windows the same case runs. `npm test`
 - **32 CLI stress cases**, each in its own process. `npm run test:stress`
 - **Real sessions** in Codex 0.163, Claude Code 2.1.258, pi 1.3.0, OpenCode 2.0.32, and T3 Code Nightly. The per-harness scripts drive real model sessions and need network plus a provider key; the unit and CLI suite does not.
 - **13 rules** in `rules.tsv`, each with a machine enforcer and a proof. `ratchet audit`
