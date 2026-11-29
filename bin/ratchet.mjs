@@ -1561,7 +1561,7 @@ function treeDigest(root) {
     const p = entry.slice(3);
     // Rename/copy entries carry the original path in the next field.
     if (code.startsWith("R") || code.startsWith("C")) i += 1;
-    if (!p || p.startsWith(".ratchet/")) continue;
+    if (!p || p.startsWith(".ratchet/") || isScratchPath(p)) continue;
     hash.update(code);
     hash.update("\0");
     hash.update(p);

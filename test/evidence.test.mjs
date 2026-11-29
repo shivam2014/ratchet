@@ -134,8 +134,29 @@ test("evidence: a partially observed change is refused unless accepted", (t) => 
   assert.match(evidence.stdout, /src\/b\.js/);
 });
 
-test("evidence: a zero-write git change can be accepted as an exception", (t) => {
-  const root = dir(t, "ratchet-evidence-git-");
+test("evidence: a scratch file after the check does not block done", (t) => {
+  const root = dir(t, "ratchet-evidence-scratch-");
+  spawnSync("git", ["init", "-q"], { cwd: root });
+  fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "scratch", private: true }));
+  spawnSync("git", ["add", "-A"], { cwd: root });
+  spawnSync(
+    "git",
+    ["-c", "user.email=test@example.com", "-c", "user.name=test", "-c", "commit.gpgsign=false", "commit", "-qm", "base"],
+    { cwd: root },
+  );
+  assert.equal(ratchet(root, ["init"]).status, 0);
+  assert.equal(start(root, "src/**").status, 0);
+  assert.equal(ratchet(root, ["check"]).status, 0);
+
+  fs.mkdirSync(path.join(root, "tmp"));
+  fs.writeFileSync(path.join(root, "tmp", "probe.md"), "throwaway\n");
+
+  const done = ratchet(root, ["done"]);
+  assert.equal(done.status, 0, done.stderr);
+  assert.match(done.stdout, /changed: 0 path\(s\)/);
+});
+
+test("evidence: a zero-write git change can be accepted as an exception", (t) => {  const root = dir(t, "ratchet-evidence-git-");
   spawnSync("git", ["init", "-q"], { cwd: root });
   fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "evidence", private: true }));
   spawnSync("git", ["add", "-A"], { cwd: root });
