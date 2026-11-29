@@ -134,7 +134,7 @@ test("merge --dry-run: prints the plan, changes no HEAD, and writes no record", 
   assert.equal(plan.branch, "feature");
   assert.equal(plan.onto, main);
   assert.deepEqual(plan.paths, ["src/a.txt"]);
-  assert.match(plan.recordPath, new RegExp(`${runId}/merge\\.json$`));
+  assert.match(slashes(plan.recordPath), new RegExp(`${runId}/merge\\.json$`));
   assert.equal(git(dir, ["rev-parse", "HEAD"]), base);
 });
 
