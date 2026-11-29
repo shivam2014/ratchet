@@ -35,6 +35,10 @@ function fixture(t) {
     fs.rmSync(root, { recursive: true, force: true });
     fs.rmSync(home, { recursive: true, force: true });
   });
+  // The parent computes scopePaths with its own env, while the child CLI gets
+  // HOME/APPDATA in ratchet(). Isolate the parent too, or Windows looks for the
+  // user copy under the runner's real AppData.
+  isolatedConfig(t, home);
   spawnSync("git", ["init", "-q"], { cwd: root });
   fs.writeFileSync(
     path.join(root, "package.json"),
@@ -182,7 +186,6 @@ function isolatedConfig(t, home) {
 
 test("self-update: plans and updates every stale scope, then reports the paths", (t) => {
   const { root, home } = fixture(t);
-  isolatedConfig(t, home);
   const repo = adapterRepo(t);
   const { user, project } = scopePaths("opencode", root, home);
   writeStale(user);
@@ -253,7 +256,6 @@ test("self-update: a foreign plugin is skipped until forced", (t) => {
 
 test("self-update: merged settings files are never adapter copies", (t) => {
   const { root, home } = fixture(t);
-  isolatedConfig(t, home);
   const repo = adapterRepo(t);
   const settings = scopePaths("claude", root, home).user;
   writeStale(
