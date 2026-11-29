@@ -251,3 +251,16 @@ test("classify: every shell piece is available for a denial", () => {
   assert.deepEqual(r.segments, ["printf 'x' > src/a.ts", "printf 'y' > lib/b.ts"]);
   assert.deepEqual(r.paths, ["src/a.ts", "lib/b.ts"]);
 });
+
+test("classify: a path names the segment that wrote it, not an earlier mention", () => {
+  const r = classifyBash("echo lib/a.ts && printf 'y' > lib/a.ts");
+  assert.deepEqual(r.paths, ["lib/a.ts"]);
+  const origin = r.pathSegments.find((entry) => entry.path === "lib/a.ts");
+  assert.equal(origin.segment, "printf 'y' > lib/a.ts");
+});
+
+test("classify: provenance survives a nested classifier", () => {
+  const r = classifyBash("echo ok && sh -c 'printf y > lib/a.ts'");
+  assert.deepEqual(r.paths, ["lib/a.ts"]);
+  assert.equal(r.pathSegments[0].segment, "sh -c 'printf y > lib/a.ts'");
+});

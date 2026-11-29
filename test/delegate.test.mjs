@@ -234,6 +234,21 @@ test("delegate: a patch list with no block is refused and the reason names the f
   assert.deepEqual(decision.delegate.missing, [...DELEGATE_FIELDS]);
 });
 
+test("delegate: a refusal carries the same rule, trigger and caller as every denial", () => {
+  const decision = delegateDecision(null, {
+    tool: "subagent",
+    input: { prompt: "apply these edits" },
+  });
+  assert.equal(decision.allow, false);
+  assert.equal(decision.reason.split("\n")[0], "delegate brief: denied");
+  assert.match(decision.reason, /rule:    delegate-brief/);
+  assert.match(decision.reason, /trigger: delegate "subagent"/);
+  assert.match(decision.reason, /caller:  bystander \(no contract\)/);
+  assert.equal(decision.rule, "delegate-brief");
+  assert.equal(decision.trigger, "delegate");
+  assert.equal(decision.caller, "bystander");
+});
+
 test("delegate: an incomplete block names exactly the missing fields", () => {
   const decision = delegateDecision(null, {
     input: { prompt: "```delegate\ngoal: ship\nwalls: none broken\n```" },
@@ -362,6 +377,9 @@ test("delegate hook: a refusal exits 2 and lands in the run trail without the pr
   assert.equal(row.tool, "subagent");
   assert.deepEqual(row.delegate.missing, [...DELEGATE_FIELDS]);
   assert.equal(row.delegate.description, "probe the guard");
+  assert.equal(row.rule, "delegate-brief");
+  assert.equal(row.trigger, "delegate");
+  assert.equal(row.caller, "owner");
 
   const report = ratchet(dir, ["report", "--session", "s-1"]);
   assert.equal(report.status, 0, report.stderr);

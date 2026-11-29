@@ -444,6 +444,18 @@ test("decide: a compound hard-rule denial names the failing segment", (t) => {
   assert.match(decision.reason, /segment: 2 of 2: git push --force origin main/);
 });
 
+test("decide: a compound denial blames the segment that wrote, not an earlier mention", (t) => {
+  const { root } = repo(t, { scope: ["src/**"] });
+  const readFirst = decide(root, event("bash", { command: "echo lib/a.ts && printf 'y' > lib/a.ts" }));
+  assert.equal(readFirst.allow, false);
+  assert.equal(readFirst.reason.split("\n")[0], "lib/a.ts: denied");
+  assert.match(readFirst.reason, /segment: 2 of 2: printf 'y' > lib\/a\.ts/);
+
+  const writeFirst = decide(root, event("bash", { command: "printf 'y' > lib/a.ts && echo lib/a.ts" }));
+  assert.equal(writeFirst.allow, false);
+  assert.match(writeFirst.reason, /segment: 1 of 2: printf 'y' > lib\/a\.ts/);
+});
+
 test("decide: denials do not offer a route around the rule", (t) => {
   const { root } = repo(t, { scope: ["src/**"] });
   const scoped = decide(root, event("write", { path: "lib/a.ts" }));
