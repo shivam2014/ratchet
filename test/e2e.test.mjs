@@ -27,6 +27,23 @@ function event(tool, input, cwd) {
   return JSON.stringify({ harness: "test", tool, input, cwd });
 }
 
+function git(cwd, args) {
+  return spawnSync(
+    "git",
+    ["-c", "user.email=test@example.com", "-c", "user.name=test", "-c", "commit.gpgsign=false", ...args],
+    { cwd, encoding: "utf8" },
+  );
+}
+
+function gitHead(cwd) {
+  const result = git(cwd, ["rev-parse", "HEAD"]);
+  return result.status === 0 ? result.stdout.trim() : null;
+}
+
+function currentRun(dir) {
+  return fs.readFileSync(path.join(dir, ".ratchet", "current"), "utf8").trim();
+}
+
 /**
  * Isolate a user-level install. HOME covers POSIX; USERPROFILE covers Windows,
  * where os.homedir() ignores HOME.
@@ -723,4 +740,161 @@ test("e2e: digest shows the global view", () => {
   assert.equal(parsed.counts.done, 1);
   assert.equal(parsed.counts.open, 1);
   assert.equal(parsed.healthy, false);
+});
+
+test("e2e: done refuses a merge that lands after the check", (t) => {
+  const dir = session();
+  fs.writeFileSync(
+    path.join(dir, "check.cjs"),
+    [
+      'const fs = require("node:fs");',
+      'const bad = fs.existsSync("src/a.ts") && fs.readFileSync("src/a.ts", "utf8").includes("bad");',
+      "process.exit(bad ? 1 : 0);",
+      "",
+    ].join("\n"),
+  );
+  assert.equal(git(dir, ["add", "-A"]).status, 0);
+  assert.equal(git(dir, ["commit", "-qm", "check"]).status, 0);
+  const trunk = git(dir, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout.trim();
+
+  // Build the branch before the contract exists: the repro is the merge that
+  // happens after the check, not how the branch was made.
+  assert.equal(git(dir, ["checkout", "-q", "-b", "bad"]).status, 0);
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "src", "a.ts"), "bad\n");
+  assert.equal(git(dir, ["add", "-A"]).status, 0);
+  assert.equal(git(dir, ["commit", "-qm", "bad file"]).status, 0);
+  assert.equal(git(dir, ["checkout", "-q", trunk]).status, 0);
+
+  assert.equal(ratchet(dir, ["init"]).status, 0);
+  const start = ratchet(dir, [
+    "task", "start",
+    "--role", "coder",
+    "--goal", "merge after check",
+    "--scope", "src/**",
+    "--verify", "node check.cjs",
+  ]);
+  assert.equal(start.status, 0, start.stderr);
+  const id = currentRun(dir);
+
+  const check = ratchet(dir, ["check"]);
+  assert.equal(check.status, 0, check.stderr);
+  assert.equal(git(dir, ["merge", "--no-ff", "--no-edit", "bad"]).status, 0);
+  const merged = gitHead(dir);
+  assert.ok(merged);
+
+  const done = ratchet(dir, ["done"]);
+  assert.equal(done.status, 1);
+  assert.match(done.stderr, /REFUSED: the last check ran on/);
+  assert.match(done.stderr, new RegExp(`HEAD is ${merged.slice(0, 12)}`));
+  assert.match(done.stderr, /ratchet check/);
+  assert.equal(fs.existsSync(path.join(dir, ".ratchet", "runs", id, "result.json")), false);
+
+  // The merged tree really fails the check. The old evidence certified a tree
+  // that no command ever saw.
+  assert.equal(ratchet(dir, ["check"]).status, 1);
+});
+
+test("e2e: done refuses a write the check did not cover, even when observed", (t) => {
+  const dir = session();
+  assert.equal(ratchet(dir, ["init"]).status, 0);
+  const start = ratchet(dir, [
+    "task", "start",
+    "--role", "coder",
+    "--goal", "write after check",
+    "--scope", "src/**",
+    "--verify", 'node -e "process.exit(0)"',
+  ]);
+  assert.equal(start.status, 0, start.stderr);
+
+  assert.equal(ratchet(dir, ["check"]).status, 0);
+  const write = ratchet(dir, ["guard"], event("write", { path: "src/a.ts" }, dir));
+  assert.equal(write.status, 0, write.stderr);
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "src/a.ts"), "export const a = 1\n");
+
+  const refused = ratchet(dir, ["done"]);
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /working tree changed after the check/);
+  assert.match(refused.stderr, /ratchet check/);
+
+  // Re-running the check gives the new tree evidence of its own.
+  assert.equal(ratchet(dir, ["check"]).status, 0);
+  const done = ratchet(dir, ["done"]);
+  assert.equal(done.status, 0, done.stderr);
+  assert.match(done.stdout, /\(1 observed, 0 unobserved\)/);
+});
+
+test("e2e: done names the head and tree its check covered", (t) => {
+  const dir = session();
+  assert.equal(ratchet(dir, ["init"]).status, 0);
+  const start = ratchet(dir, [
+    "task", "start",
+    "--role", "coder",
+    "--goal", "name the head",
+    "--scope", "src/**",
+    "--verify", 'node -e "process.exit(0)"',
+  ]);
+  assert.equal(start.status, 0, start.stderr);
+  const id = currentRun(dir);
+  assert.equal(ratchet(dir, ["check"]).status, 0);
+  const head = gitHead(dir);
+
+  const done = ratchet(dir, ["done"]);
+  assert.equal(done.status, 0, done.stderr);
+  assert.match(done.stdout, new RegExp(`checked: ${head.slice(0, 12)}`));
+  assert.match(done.stdout, /tree [a-f0-9]{12}/);
+
+  const result = JSON.parse(fs.readFileSync(path.join(dir, ".ratchet", "runs", id, "result.json"), "utf8"));
+  assert.equal(result.checks.head, head);
+  assert.match(result.checks.tree, /^[a-f0-9]{64}$/);
+  assert.equal(result.git.head, head);
+
+  const evidence = JSON.parse(ratchet(dir, ["evidence", "--json"]).stdout);
+  assert.equal(evidence.checks.head, head);
+  assert.equal(evidence.checks.tree, result.checks.tree);
+});
+
+test("e2e: done refuses check evidence with no recorded head", (t) => {
+  const dir = session();
+  assert.equal(ratchet(dir, ["init"]).status, 0);
+  const start = ratchet(dir, [
+    "task", "start",
+    "--role", "coder",
+    "--goal", "legacy check",
+    "--scope", "src/**",
+    "--verify", 'node -e "process.exit(0)"',
+  ]);
+  assert.equal(start.status, 0, start.stderr);
+  const id = currentRun(dir);
+  assert.equal(ratchet(dir, ["check"]).status, 0);
+
+  // A record written before head/tree tracking carries neither field. It cannot
+  // certify the tree it never named; the fix asks for one fresh check.
+  const file = path.join(dir, ".ratchet", "runs", id, "checks.json");
+  const report = JSON.parse(fs.readFileSync(file, "utf8"));
+  delete report.head;
+  delete report.tree;
+  fs.writeFileSync(file, `${JSON.stringify(report, null, 2)}\n`);
+
+  const done = ratchet(dir, ["done"]);
+  assert.equal(done.status, 1);
+  assert.match(done.stderr, /before head\/tree tracking/);
+  assert.match(done.stderr, /cannot certify HEAD/);
+  assert.match(done.stderr, /ratchet check/);
+});
+
+test("e2e: a read-only research contract needs no checks", (t) => {
+  const dir = tempRepo(t, "ratchet-", { name: "research", private: true });
+  assert.equal(ratchet(dir, ["init"]).status, 0);
+  const start = ratchet(dir, ["task", "start", "--role", "researcher", "--goal", "read the notes"]);
+  assert.equal(start.status, 0, start.stderr);
+  const id = currentRun(dir);
+
+  const done = ratchet(dir, ["done"]);
+  assert.equal(done.status, 0, done.stderr);
+  assert.match(done.stdout, /checks: none \(read-only\)/);
+  const result = JSON.parse(fs.readFileSync(path.join(dir, ".ratchet", "runs", id, "result.json"), "utf8"));
+  assert.equal(result.verdict, "done");
+  assert.equal(result.checks.head, null);
 });

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // @ts-check
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -576,11 +577,31 @@ function rescopes(contract) {
 /**
  * Destructive commands act as the contract's lead. A worker alias inherits the
  * boundary for guard and check purposes, but it cannot close or amend the
- * lead's run: that would let a subagent end its parent's contract.
+ * lead's run: that would let a subagent end its parent's contract. A manual
+ * contract has no lead: it belongs to the human CLI, and a session reaching it
+ * through the fallback pointer must not close, amend, rescope, or abandon it.
  */
 function assertLeadOwner(contract, sessionId, command) {
+  if (!sessionId) return;
   const lead = leadSession(contract);
-  if (!sessionId || !lead || lead === sessionId) return;
+  if (!lead) {
+    const retry =
+      {
+        done: "ratchet done",
+        abandon: 'ratchet abandon --reason "..."',
+        amend: 'ratchet amend --reason "..."',
+        rescope: 'ratchet task rescope --add "glob" --reason "..."',
+        escalate: 'ratchet task escalate --max-writes N --reason "..."',
+        approve: 'ratchet approve --rule <rule> --reason "..."',
+      }[command] ?? `ratchet ${command}`;
+    fail(
+      [
+        `${contract.id} is a manual contract; it belongs to the CLI, not session ${sessionId}.`,
+        `run: ${retry}  (without --session)`,
+      ].join("\n"),
+    );
+  }
+  if (lead === sessionId) return;
   fail(
     [
       `session ${sessionId} is a worker alias of ${contract.id}; the lead session ${lead} owns it.`,
@@ -805,14 +826,6 @@ function startAdmission(root, { sessionId = null, userRoot = false, readOnly = f
           leadSession(contract) !== sessionId,
       )
     : [];
-  const blockers = live.filter((contract) => {
-    if (owned.includes(contract) || workerFor.includes(contract)) return false;
-    // A user root is shared: the human CLI's manual contract, or another
-    // session's contract, does not block this session's own boundary. A second
-    // manual contract still cannot shadow the first.
-    if (userRoot) return sessionId ? false : !isSessionBound(contract);
-    return sessionId ? !isSessionBound(contract) : true;
-  });
 
   if (workerFor.length) {
     const first = workerFor[0];
@@ -827,35 +840,15 @@ function startAdmission(root, { sessionId = null, userRoot = false, readOnly = f
   }
 
   // A repo root has one index and one staging area: a reader may join, but a
-  // second writer must take its own worktree.
+  // second writer must take its own worktree. Only two writers conflict on the
+  // staging area, so a reader or deploy may join a writer across the
+  // manual/session boundary in either direction.
   const otherLive = live.filter(
     (contract) => !owned.includes(contract) && !workerFor.includes(contract),
   );
   if (!userRoot && !readOnly && role !== "deploy") {
     const writer = otherLive.find((contract) => isWriterContract(contract));
     if (writer) return { refusal: writerConflictHint(root, writer, sessionId) };
-  }
-
-  if (blockers.length) {
-    const first = blockers[0];
-    return {
-      refusal: sessionId
-        ? [
-            `a manual contract is still live: ${first.id} (${lastWriteLine(root, first.id)})`,
-            "a session cannot replace the human CLI's contract",
-            "finish it with: ratchet done",
-            'or close it with: ratchet abandon --reason "..."',
-            `or attach this session to it: ratchet task bind --session ${sessionId} --run ${first.id}`,
-          ]
-        : [
-            `${blockers.length} session-bound contract(s) are live: ${blockers.map((c) => c.id).join(", ")}`,
-            "a manual contract would make this checkout multi-live without a session owner",
-            "finish each with: ratchet done --session <id>",
-            'or close one with: ratchet abandon --run <id> --reason "..."',
-            "start a session contract instead: ratchet task start --session <id> ...",
-            "one worktree per lead is still the safest split",
-          ],
-    };
   }
 
   // A live contract the caller does not force away is the first refusal: it
@@ -1098,11 +1091,11 @@ function commandTask(args) {
     });
     if (attestation) contract.attestation = true;
     if (sessionId) contract.session_id = sessionId;
-    // A session contract at a user root must not take the CLI fallback from a
-    // live manual contract. The manual stays current; the session resolves its
-    // own run by id.
+    // A session contract never takes the CLI fallback from a live manual
+    // contract, at a user root or a repo root. The manual stays current; the
+    // session resolves its own run by id.
     const manualLive = fresh.live.some((run) => !isSessionBound(run));
-    saveContract(root, contract, { pointer: !(userRoot && sessionId && manualLive) });
+    saveContract(root, contract, { pointer: !(sessionId && manualLive) });
     return { contract, superseded: fresh.owned.map((run) => run.id) };
   });
 
@@ -1467,6 +1460,7 @@ function commandCheck(args) {
 
     const at = new Date().toISOString();
     const head = headCommit(root);
+    const tree = treeDigest(root);
     const architecture = config.architecture ? architectureCheck(root, config) : null;
     printArchitecture(architecture);
     const report = {
@@ -1483,6 +1477,7 @@ function commandCheck(args) {
         reason: why,
         at,
         head,
+        tree,
         session: sessionId ?? contract.session_id ?? null,
       },
     };
@@ -1508,8 +1503,10 @@ function commandCheck(args) {
   const checks = contract?.verify.length ? contract.verify : config.checks ?? [];
   if (!checks.length) fail("No checks configured. Add them to .ratchet/config.json or pass --verify at task start.");
   const report = runChecks(root, checks, { timeoutMs: Number(args.one("timeout", 120000)) });
-  // A coder contract may push only the commit this check certified.
+  // A coder contract may push only the commit this check certified. The tree
+  // digest covers uncommitted work the commit does not name.
   report.head = headCommit(root);
+  report.tree = treeDigest(root);
   if (contract) saveChecks(root, contract.id, report);
   else writeJson(path.join(stateDir(root), "last-check.json"), report);
   for (const r of report.results) {
@@ -1543,6 +1540,95 @@ function gitFacts(root) {
   };
 }
 
+/**
+ * A digest of the working tree a check actually saw: every changed or untracked
+ * path plus its bytes. HEAD alone cannot prove this, because a write or merge
+ * can leave HEAD unchanged or move it after the check. Ratchet's own state is
+ * excluded: saving the check result must not change the tree it certifies.
+ */
+function treeDigest(root) {
+  const status = spawnSync("git", ["status", "--porcelain", "-z", "--untracked-files=all"], {
+    cwd: root,
+    encoding: "utf8",
+  });
+  if (status.status !== 0) return null;
+  const hash = crypto.createHash("sha256");
+  const parts = String(status.stdout || "").split("\0");
+  for (let i = 0; i < parts.length; i++) {
+    const entry = parts[i];
+    if (!entry || entry.length < 4) continue;
+    const code = entry.slice(0, 2);
+    const p = entry.slice(3);
+    // Rename/copy entries carry the original path in the next field.
+    if (code.startsWith("R") || code.startsWith("C")) i += 1;
+    if (!p || p.startsWith(".ratchet/")) continue;
+    hash.update(code);
+    hash.update("\0");
+    hash.update(p);
+    hash.update("\0");
+    try {
+      hash.update(fs.readFileSync(path.join(root, p)));
+    } catch {
+      hash.update("<missing>");
+    }
+    hash.update("\0");
+  }
+  return hash.digest("hex");
+}
+
+/**
+ * `done` certifies a tree, so the stored evidence has to name the HEAD and the
+ * working tree it covered. A later commit, merge, or write leaves that record
+ * stale; ask for a fresh check instead of certifying a tree no command saw.
+ * A non-git root has no HEAD: the observation audit is its tree record.
+ */
+function assertCheckCoverage(root, contract, checks) {
+  const head = headCommit(root);
+  if (!head) return;
+  const tree = treeDigest(root);
+  const attested = isAttestationReport(checks);
+  const recordedHead = attested ? checks.attestation?.head : checks.head;
+  const recordedTree = attested ? checks.attestation?.tree : checks.tree;
+  const label = attested ? "attestation" : "check";
+  const rerun = attested
+    ? 'Record the attestation again: ratchet check --attest --by <who> --reason "..."'
+    : "Run: ratchet check";
+  if (!recordedHead || !recordedTree) {
+    fail(
+      [
+        `REFUSED: ${contract.id} has ${label} evidence from before head/tree tracking; it cannot certify HEAD ${shortHash(head)}.`,
+        rerun,
+      ].join("\n"),
+    );
+  }
+  if (recordedHead !== head) {
+    fail(
+      [
+        `REFUSED: the last ${label} ran on ${shortHash(recordedHead)}, HEAD is ${shortHash(head)}.`,
+        "The final commit is not covered by that evidence.",
+        rerun,
+      ].join("\n"),
+    );
+  }
+  if (!tree) {
+    fail(
+      [
+        `REFUSED: the ${label} recorded a tree, but git cannot report the working tree now.`,
+        "Fix the checkout, then retry.",
+      ].join("\n"),
+    );
+  }
+  if (recordedTree !== tree) {
+    fail(
+      [
+        `REFUSED: the working tree changed after the ${label} (tree ${shortHash(recordedTree)}, now ${shortHash(tree)}).`,
+        "The evidence covers the tree the check saw, not the files as they are now.",
+        rerun,
+      ].join("\n"),
+    );
+  }
+}
+
 function resultFor(root, contract, checks, extra = {}) {
   const state = loadState(root, contract.id);
   return {
@@ -1574,6 +1660,8 @@ function resultFor(root, contract, checks, extra = {}) {
           ok: checks.ok,
           ranAt: checks.ranAt,
           empty: Boolean(checks.empty),
+          head: checks.head ?? null,
+          tree: checks.tree ?? null,
           ...(isAttestationReport(checks)
             ? { kind: "attestation", attestation: checks.attestation }
             : {}),
@@ -1683,6 +1771,11 @@ function commandDone(args) {
       ].join("\n"),
     );
   }
+
+  // The evidence has to name the final tree. Scope is judged first so an
+  // out-of-scope write keeps its more specific refusal; anything in scope that
+  // moved after the check is still uncertified and needs a fresh run.
+  if (storedChecks) assertCheckCoverage(root, contract, checks);
 
   // Evidence has to cover the tree, not just the check command. A non-git root
   // has no diff, so observation is the only audit; a contract that observed no
@@ -1807,6 +1900,9 @@ function commandDone(args) {
           : "none (read-only)"
       }`,
     );
+    if (storedChecks && result.checks.head) {
+      out(`checked: ${shortHash(result.checks.head)}  (tree ${shortHash(result.checks.tree)})`);
+    }
   }
   if (amendments.length) out(`amended: ${amendments.map((a) => a.reason).join("; ")}`);
   if (budgetAmendments.length) {
@@ -3027,6 +3123,11 @@ function commandEvidence(args) {
       evidence.checks.ok = Boolean(storedChecks.ok);
       evidence.checks.attestation = storedChecks.attestation ?? null;
     }
+  } else if (evidence.checks && storedChecks) {
+    // Name the exact head and tree the command covered. The result builder in
+    // lib/evidence.mjs predates this record, so attach it here.
+    evidence.checks.head = storedChecks.head ?? null;
+    evidence.checks.tree = storedChecks.tree ?? null;
   }
   const clean = evidenceClean(evidence);
   if (args.has("json")) {
@@ -3055,6 +3156,9 @@ function commandEvidence(args) {
   } else if (evidence.checks) {
     const passed = evidence.checks.results.filter((entry) => entry.status === 0).length;
     out(`checks:     ${passed}/${evidence.checks.results.length} pass  (${evidence.checks.ranAt})`);
+    if (evidence.checks.head) {
+      out(`checked:    ${shortHash(evidence.checks.head)}  (tree ${shortHash(evidence.checks.tree)})`);
+    }
     for (const entry of evidence.checks.results) {
       out(`  ${entry.status === 0 ? "PASS" : "FAIL"}  ${entry.id}  ${entry.cmd}`);
     }

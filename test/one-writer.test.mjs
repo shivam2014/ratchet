@@ -61,6 +61,19 @@ function startOk(dir, options) {
   return result;
 }
 
+/** Start any role, including deploy (which takes no scope) and readers. */
+function startWith(dir, { goal, session = null, role = "coder", readOnly = false }) {
+  return ratchet(dir, [
+    "task", "start",
+    "--role", role,
+    "--goal", goal,
+    ...(role === "deploy" ? [] : ["--scope", "src/**"]),
+    "--verify", VERIFY,
+    ...(readOnly ? ["--read-only"] : []),
+    ...(session ? ["--session", session] : []),
+  ]);
+}
+
 test("one writer: a repo root refuses a second writer before touching state", (t) => {
   const dir = tempRepo(t, "ratchet-one-writer-", { name: "one-writer", private: true });
   assert.equal(ratchet(dir, ["init"]).status, 0);
@@ -223,4 +236,71 @@ test("one writer: a user root keeps manual and session writers coexisting", (t) 
   assert.equal(status.status, 0, status.stderr);
   assert.match(status.stdout, /live: 2 contract\(s\) in this user root/);
   assert.match(status.stdout, /user root; contracts fence their own scope/);
+});
+
+test("one writer: a session cannot close, amend, rescope, or abandon a manual contract", (t) => {
+  const dir = tempRepo(t, "ratchet-one-writer-", { name: "one-writer", private: true });
+  assert.equal(ratchet(dir, ["init"]).status, 0);
+  startOk(dir, { goal: "manual owner" });
+  const id = current(dir);
+  assert.ok(id);
+
+  const attempts = [
+    ["done", "--session", "s-drift"],
+    ["amend", "--session", "s-drift", "--reason", "not the session's"],
+    ["task", "rescope", "--session", "s-drift", "--add", "src/**", "--reason", "not the session's"],
+    ["abandon", "--session", "s-drift", "--reason", "not the session's"],
+  ];
+  for (const args of attempts) {
+    const refused = ratchet(dir, args);
+    assert.equal(refused.status, 1, `${args.join(" ")}\n${refused.stdout}${refused.stderr}`);
+    assert.match(refused.stderr, /manual contract/);
+    assert.match(refused.stderr, /without --session/);
+  }
+
+  // Nothing the session asked for happened: the run is still live and unsigned.
+  assert.equal(current(dir), id);
+  assert.equal(fs.existsSync(resultFile(dir, id)), false);
+  assert.equal(ratchet(dir, ["check"]).status, 0);
+  const done = ratchet(dir, ["done"]);
+  assert.equal(done.status, 0, done.stderr);
+});
+
+test("one writer: a reader or deploy joins a writer across the manual boundary", (t) => {
+  const cases = [
+    {
+      label: "manual writer, session reader",
+      first: { session: null, role: "coder" },
+      second: { session: "s-reader", role: "reviewer", readOnly: true },
+    },
+    {
+      label: "manual writer, session deploy",
+      first: { session: null, role: "coder" },
+      second: { session: "s-deploy", role: "deploy" },
+    },
+    {
+      label: "session writer, manual reader",
+      first: { session: "s-writer", role: "coder" },
+      second: { session: null, role: "reviewer", readOnly: true },
+    },
+    {
+      label: "session writer, manual deploy",
+      first: { session: "s-writer", role: "coder" },
+      second: { session: null, role: "deploy" },
+    },
+  ];
+
+  for (const [index, entry] of cases.entries()) {
+    const dir = tempRepo(t, "ratchet-one-writer-", { name: `coexist-${index}`, private: true });
+    assert.equal(ratchet(dir, ["init"]).status, 0);
+    const first = startWith(dir, { ...entry.first, goal: `first ${index}` });
+    assert.equal(first.status, 0, `${entry.label} first:\n${first.stderr}`);
+    const firstId = current(dir);
+
+    const second = startWith(dir, { ...entry.second, goal: `second ${index}` });
+    assert.equal(second.status, 0, `${entry.label} second:\n${second.stderr}`);
+
+    // A session contract never takes the CLI fallback from the manual run.
+    if (!entry.first.session) assert.equal(current(dir), firstId, entry.label);
+  }
 });

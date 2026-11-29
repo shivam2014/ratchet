@@ -64,6 +64,14 @@ function head(dir) {
   return result.status === 0 ? result.stdout.trim() : null;
 }
 
+function git(dir, args) {
+  return spawnSync(
+    "git",
+    ["-c", "user.email=test@example.com", "-c", "user.name=test", "-c", "commit.gpgsign=false", ...args],
+    { cwd: dir, encoding: "utf8" },
+  );
+}
+
 test("attestation: a no-command contract starts, attests, and closes", (t) => {
   const dir = repo(t);
   const started = startAttested(dir);
@@ -292,4 +300,51 @@ test("attestation: done refuses a forged record in either direction", (t) => {
   const attestedClose = ratchet(attestedDir, ["done"]);
   assert.equal(attestedClose.status, 1);
   assert.match(attestedClose.stderr, /declares an attested check; no command result can close it/);
+});
+
+test("attestation: done refuses an attestation whose head or tree moved", (t) => {
+  const dir = repo(t);
+  assert.equal(startAttested(dir).status, 0);
+  const id = current(dir);
+
+  const attested = ratchet(dir, [
+    "check",
+    "--attest",
+    "--by",
+    "Ada",
+    "--reason",
+    "read every section",
+  ]);
+  assert.equal(attested.status, 0, attested.stderr);
+  const report = checks(dir, id);
+  assert.equal(report.attestation.head, head(dir));
+  assert.match(report.attestation.tree, /^[a-f0-9]{64}$/);
+
+  // A write after the attestation leaves the tree uncovered.
+  fs.mkdirSync(path.join(dir, "notes"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "notes", "a.md"), "after the attestation\n");
+  const moved = ratchet(dir, ["done"]);
+  assert.equal(moved.status, 1);
+  assert.match(moved.stderr, /working tree changed after the attestation/);
+  assert.match(moved.stderr, /ratchet check --attest/);
+  assert.equal(fs.existsSync(path.join(runDir(dir, id), "result.json")), false);
+
+  // Re-record at the new tree, then move HEAD with a commit.
+  const again = ratchet(dir, [
+    "check",
+    "--attest",
+    "--by",
+    "Ada",
+    "--reason",
+    "read every section and the new note",
+  ]);
+  assert.equal(again.status, 0, again.stderr);
+  assert.equal(git(dir, ["add", "-A"]).status, 0);
+  assert.equal(git(dir, ["commit", "-qm", "note"]).status, 0);
+
+  const stale = ratchet(dir, ["done"]);
+  assert.equal(stale.status, 1);
+  assert.match(stale.stderr, /the last attestation ran on/);
+  assert.match(stale.stderr, /HEAD is/);
+  assert.match(stale.stderr, /ratchet check --attest/);
 });
