@@ -30,8 +30,10 @@ Every Ratchet feature, how it is tested, and the result. `npm test` is determini
 | Windows classifier | `test/classify-windows.test.mjs` | cmd/PowerShell write verbs, drive and UNC paths, recursion, hard rules, fail-closed payloads |
 | WSL sandbox | `test/sandbox-wsl.test.mjs` | detection, drive/Git-Bash path translation, bwrap argv, base64 payload |
 | pi adapter lifecycle | `test/pi-adapter.test.mjs` | prompt auto contract and brief, tool deny, post-check context, stop block and allow, no-op outside a repo |
+| DSH adapter lifecycle | `test/dsh-adapter.test.mjs` | Cordis exports, write/bash allow and deny, target resolution, idle and kill switch, fail-closed, sandbox advisory/required, post-check context, delegate brief and peer-brief gates, prompt brief, stop steering, concurrent guards |
+| DSH install and loader | `test/dsh-install.test.mjs` | user-scope install, home patch entries and preservation, uninstall, doctor, stale update, status, real DSH ACP profile boot with the installed plugin |
 
-Total: 479 tests; on non-Windows hosts 478 pass and one Windows-only sandbox check is skipped.
+Total: 764 tests; on non-Windows hosts 763 pass and one Windows-only sandbox check is skipped.
 
 ```bash
 npm test
@@ -51,7 +53,8 @@ npm run test:stress
 | Claude Code 2.1.258 | `npm run test:claude` | PASS | Isolated `CLAUDE_CONFIG_DIR` with only the Ratchet hook; `Write` allow and deny; check + done; OpenCode Go provider via `claude-go` |
 | pi 1.3.0 | `npm run test:pi` | PASS | Only the Ratchet extension loaded; auto contract from the prompt; `write` allow and deny; check + done; OpenCode Go provider |
 | OpenCode 2.0.32 | `npm run test:opencode` | PASS | v2 plugin API; `write` allow and deny; check + done |
-| T3 Code Nightly | `ratchet install --harness t3` + live thread | PASS (live) | OpenCode provider plugin: allow inside, deny outside; post-write checks. No T3-native prompt/stop. |
+| T3 Code Nightly (OpenCode) | `ratchet install --harness t3` + live thread | PASS (live) | OpenCode provider plugin: allow inside, deny outside; post-write checks. No T3-native prompt/stop. |
+| DeepSeek Harness (T3 Code) | `test/dsh-adapter.test.mjs`, `test/dsh-install.test.mjs` | PASS (unit + loader boot) | Cordis plugin hooks, installer/uninstaller, doctor, and real DSH ACP profile boot. Live T3 thread proof pending a new DSH session. |
 | Cursor | none | Not tested | Not installed on this machine; no adapter claimed |
 
 ### Isolation used
@@ -60,6 +63,7 @@ npm run test:stress
 - Claude: `CLAUDE_CONFIG_DIR=~/.claude-ratchet-test`, one `PreToolUse` hook, no plugins.
 - pi: `--no-extensions --extension adapters/pi/ratchet.ts --no-skills --no-context-files --no-mcp`.
 - OpenCode: project `.opencode/plugins/ratchet.js` only, `--standalone` server.
+- DSH: `DSH_HOME` in a temp directory; real `dsh --profile loadtest --from-default-profile acp` boot with the installed plugin; adapter handlers exercised against a fake Cordis context and real Ratchet CLI.
 
 ## Bugs the tests found
 

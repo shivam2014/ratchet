@@ -328,6 +328,7 @@ What the fence does not cover: write and edit tool calls (those are path-checked
 
 ```bash
 ratchet install --harness pi,claude,opencode,t3,codex --project --yes
+ratchet install --harness dsh --user --yes
 ratchet status
 ```
 
@@ -336,15 +337,16 @@ ratchet status
 | pi | `.pi/extensions/ratchet.ts`, `.pi/skills/ratchet-mode` | strong: `before_agent_start`, `tool_call`, `tool_result`, `agent_end` hooks |
 | Claude Code | `.claude/settings.json` PreToolUse hook, `.claude/skills/ratchet-mode` | strong: `PreToolUse` |
 | OpenCode | `.opencode/plugins/ratchet.js` (v2 API; v1 fallback), `.agents/skills/ratchet-mode` | partial: built-in tools and delegate briefs; MCP may bypass. Its hook can rewrite a bash command, so the optional write fence is real there |
-| T3 Code | OpenCode provider plugin: tool guard, delegate briefs, and post-write checks; git/CI stop | partial: no T3-native prompt/stop yet; the plugin resolves the repo from each call because T3 roots one OpenCode instance at the app workspace. The OpenCode rewrite applies |
+| T3 Code (OpenCode provider) | OpenCode provider plugin: tool guard, delegate briefs, and post-write checks; git/CI stop | partial: no T3-native prompt/stop yet; the plugin resolves the repo from each call because T3 roots one OpenCode instance at the app workspace. The OpenCode rewrite applies |
+| DeepSeek Harness (T3 Code) | `~/.dsh/plugins/ratchet.mjs`, one row in `~/.dsh/cordis.patch.yml`, `.agents/skills/ratchet-mode` | strong: prompt brief, pre-tool guard for every tool including MCP tools, delegate briefs and peer-brief checks, post-check context, and stop gate via steering. The sandbox fence is advisory because DSH cannot rewrite tool arguments; `sandbox.required` denies |
 | Codex | `.codex/hooks.json` PreToolUse hook, `.agents/skills/ratchet-mode` | strong for `Bash`, `apply_patch`, and MCP; hosted tools are not covered; requires hook trust |
 | Cursor | not auto-installed yet; same `PreToolUse` shape as Claude | strong, verify current hook config |
 
-Global paths are `~/.pi/agent/extensions`, `~/.claude/settings.json`, `~/.config/opencode/plugins`, `~/.codex/hooks.json`, and `~/.agents/skills`. `ratchet status` reports adapters found on disk even when this repo has no install manifest, and labels them `(detected)`. It hashes each OpenCode and pi adapter copy against the bundled file and prints `STALE <path>: run ratchet install --harness <name> --<scope>`; `ratchet doctor` reports the same check.
+Global paths are `~/.pi/agent/extensions`, `~/.claude/settings.json`, `~/.config/opencode/plugins`, `~/.codex/hooks.json`, `~/.dsh/plugins` with `~/.dsh/cordis.patch.yml`, and `~/.agents/skills`. `ratchet status` reports adapters found on disk even when this repo has no install manifest, and labels them `(detected)`. It hashes each OpenCode, pi, and DSH adapter copy against the bundled file and prints `STALE <path>: run ratchet install --harness <name> --<scope>`; `ratchet doctor` reports the same check.
 
 For Bash calls the adapter resolves the repo from the command's `cd` target first, then the tool's `workdir`, then absolute paths. A `cd ~/repo && git commit` is guarded by `~/repo` even when the tool's workdir is `$HOME`; setting the workdir to the repo is still the clearer habit. A write resolves the repo from its target and stops at that repo's boundary, so one checkout's contract never governs another's files.
 
-T3 Code subagents share the plugin and their thread directory. The subagent call itself is checked as `delegate.before`, so the brief must carry goal, walls, verify, and open questions before the child starts. After that, a delegate works under the lead's contract only after `ratchet task bind --session <child-id>`; until then the denial names the lead and the exact bind command. Five concurrent binds are serialized by a state lock.
+T3 Code subagents share the plugin and their thread directory. The subagent call itself is checked as `delegate.before`, so the brief must carry goal, walls, verify, and open questions before the child starts. After that, a delegate works under the lead's contract only after `ratchet task bind --session <child-id>`; until then the denial names the lead and the exact bind command. Five concurrent binds are serialized by a state lock. The DeepSeek harness adapter covers T3 Code threads on the `deepseek_harness` provider and also sees MCP-backed T3 tools such as `delegate_task`.
 
 In a repo with `.ratchet/config.json`, a write with no live contract is denied, not waved through; read-only commands (`git status`, `grep`) and `ratchet task start` remain allowed so the gate can be armed. Interpreter payloads — `python3 - <<EOF`, `node <<EOF`, `bun -e`, `sh -s`, `node -e`, `perl -e` — are denied even when the body names an in-scope path, because the guard cannot see the rest of it; write a probe script under the temp folder for a read-only probe, or put the code in a file inside the scope for task code.
 
