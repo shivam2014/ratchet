@@ -2526,10 +2526,14 @@ function harnessChecks(repoRoot, requested, root) {
     const paths = dshPaths(home);
     const pluginExists = fs.existsSync(paths.plugin);
     const patchRaw = fs.existsSync(paths.patch) ? readText(paths.patch, "") : "";
+    // The patch stores the plugin as a JSON string, so a Windows path is
+    // escaped there. Match the stored form first, then the plain path for a
+    // hand-written row.
+    const pluginRef = JSON.stringify(paths.plugin);
     const entryPresent =
       patchRaw.includes(DSH_PATCH_START) &&
       patchRaw.includes(DSH_PATCH_ID) &&
-      patchRaw.includes(paths.plugin);
+      (patchRaw.includes(pluginRef) || patchRaw.includes(paths.plugin));
     add("dsh plugin file", pluginExists, paths.plugin);
     add("dsh home patch entry", entryPresent, paths.patch);
     if (pluginExists) {
