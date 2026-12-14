@@ -265,7 +265,12 @@ test("dsh adapter: sandbox stays advisory and required denies on a non-rewriting
   const required = harness(dir);
   const denied = await required.before({ name: "bash", arguments: { command: "echo hello" } });
   assert.equal(denied.kind, "deny");
-  assert.match(denied.reason, /cannot rewrite tool input|cannot rewrite a bash command/);
+  // Windows has no backend at all, so required denies for unavailability before
+  // the non-rewriting rule is reached. Both are a denial.
+  assert.match(
+    denied.reason,
+    /cannot rewrite tool input|cannot rewrite a bash command|Sandbox required but unavailable/,
+  );
 });
 
 test("dsh adapter: after attaches post-check failures as context on the next step", { skip: skipped }, async (t) => {
