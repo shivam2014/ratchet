@@ -175,7 +175,7 @@ test("route: a deploy auto policy gets no write scope, so a write is refused", (
   assert.match(write.stderr, /no write scope/);
 });
 
-test("route: an auto writer with no check is refused with the two ways out", (t) => {
+test("route: an auto writer with no check is quiet at prompt time", (t) => {
   const root = noChecksRepo(t);
   const routed = routePrompt(root, prompt(root, "build a thing", "s-1"));
 
@@ -183,10 +183,11 @@ test("route: an auto writer with no check is refused with the two ways out", (t)
   assert.equal(routed.contract, null);
   assert.equal(routed.route, null);
   assert.match(routed.reason, /no check that can fail/);
-  assert.match(routed.hint, /REFUSED: auto routing found no check that can fail/);
-  assert.match(routed.hint, /Add a check to \.ratchet\/config\.json/);
-  assert.match(routed.hint, /ratchet task start --role coder/);
-  assert.match(routed.hint, /--attest/);
+  assert.equal(routed.hint, undefined);
+  assert.match(routed.notice, /no check can fail/);
+  assert.match(routed.notice, /--attest/);
+  assert.equal(routed.notice.split("\n").length, 1);
+  assert.doesNotMatch(routed.notice, /REFUSED/);
   assert.equal(fs.existsSync(path.join(root, ".ratchet", "runs")), false);
   assert.equal(fs.existsSync(path.join(root, ".ratchet", "current")), false);
 });
@@ -198,13 +199,14 @@ test("route: the prompt hook surfaces a missing check and leaves no writer", (t)
   const decision = JSON.parse(first.stdout);
   assert.equal(decision.created, false);
   assert.equal(decision.run, null);
-  assert.match(decision.context, /no check that can fail/);
+  assert.match(decision.context, /no check can fail/);
+  assert.doesNotMatch(decision.context, /REFUSED: auto routing/);
 
   const second = run(root, ["hook"], JSON.stringify(prompt(root, "second", "s-2")));
   assert.equal(second.status, 0, second.stderr);
   const other = JSON.parse(second.stdout);
   assert.equal(other.created, false);
-  assert.match(other.context, /no check that can fail/);
+  assert.match(other.context, /no check can fail/);
   assert.doesNotMatch(other.context, /already writing/);
   assert.equal(fs.existsSync(path.join(root, ".ratchet", "runs")), false);
 });
@@ -217,7 +219,7 @@ test("route: an auto policy whose check cannot fail is refused", (t) => {
 
   const routed = routePrompt(root, prompt(root));
   assert.equal(routed.created, false);
-  assert.match(routed.hint, /a check that cannot fail: "true"/);
+  assert.match(routed.notice, /cannot fail: "true"/);
 });
 
 test("route: a manual writer is not adopted past the deploy policy", (t) => {
@@ -262,8 +264,8 @@ test("route: a deploy auto policy with no check is refused without an attestatio
   const routed = routePrompt(root, prompt(root, "ship it", "s-1"));
 
   assert.equal(routed.created, false);
-  assert.match(routed.hint, /A deploy contract needs a runnable check/);
-  assert.doesNotMatch(routed.hint, /--attest/);
+  assert.match(routed.notice, /deploy needs a check that can fail/);
+  assert.doesNotMatch(routed.notice, /--attest/);
 });
 
 test("route: a read-only auto policy needs no check, as in task start", (t) => {

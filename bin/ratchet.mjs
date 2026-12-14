@@ -103,6 +103,7 @@ import {
   dshPaths,
   DSH_PATCH_ID,
   DSH_PATCH_START,
+  fenceCapability,
 } from "../lib/harnesses.mjs";
 import { opencodeConfigDir } from "../lib/platform.mjs";
 import readline from "node:readline/promises";
@@ -1366,7 +1367,7 @@ function commandHook(args) {
     // A refused route has no contract to brief, but the session still needs
     // the reason and the command that fixes it before its first write.
     decision = {
-      context: routed.contract ? briefText(root, routed.contract) : routed.hint ?? null,
+      context: routed.contract ? briefText(root, routed.contract) : routed.hint ?? routed.notice ?? null,
       run: routed.contract?.id ?? null,
       created: routed.created,
     };
@@ -2620,6 +2621,13 @@ function commandDoctor(args) {
     .filter(Boolean);
   if (requested.includes("all")) requested.push("codex", "claude", "dsh");
   if (requested.length) checks.push(...harnessChecks(path.join(import.meta.dirname, ".."), requested, root));
+  // Capability is a different fact from evidence: a harness whose hook cannot
+  // rewrite a bash command keeps the fence advisory even when the backend exists.
+  const fenceNames = (requested.length ? requested : Object.keys(manifest.installed ?? {}))
+    .filter((name) => ORDER.includes(name));
+  if (fenceNames.length) {
+    out(`fence: ${fenceNames.map((name) => `${name} ${fenceCapability(name)}`).join(", ")}`);
+  }
   for (const c of checks) out(`${c.ok ? "PASS" : c.hard ? "FAIL" : "WARN"}  ${c.name}  ${c.detail}`);
   process.exit(checks.some((c) => c.hard && !c.ok) ? 1 : 0);
 }
