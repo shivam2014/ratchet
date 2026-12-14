@@ -3,6 +3,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { spawn, spawnSync } from "node:child_process";
 import {
   appendJsonl,
@@ -99,6 +100,10 @@ import {
   loadManifest,
   saveManifest,
   which,
+  dshPaths,
+  DSH_PATCH_ID,
+  DSH_PATCH_START,
+  fenceCapability,
 } from "../lib/harnesses.mjs";
 import { opencodeConfigDir } from "../lib/platform.mjs";
 import readline from "node:readline/promises";
@@ -409,7 +414,7 @@ function commandInit(args) {
   out(`checks: ${config.checks.length ? config.checks.map((c) => c.id).join(", ") : "none detected"}`);
   out("");
   out("next:");
-  out(`  ratchet install --project --harness pi,claude,opencode,t3`);
+  out(`  ratchet install --project --harness pi,claude,opencode,t3,codex`);
   out(`  ratchet brief --init     # optional intake; task start --require-brief locks it`);
   out(`  ratchet task start --role coder --goal "what you are changing" --scope "src/**" --verify "npm test"`);
   out("  ratchet check");
@@ -1362,7 +1367,7 @@ function commandHook(args) {
     // A refused route has no contract to brief, but the session still needs
     // the reason and the command that fixes it before its first write.
     decision = {
-      context: routed.contract ? briefText(root, routed.contract) : routed.hint ?? null,
+      context: routed.contract ? briefText(root, routed.contract) : routed.hint ?? routed.notice ?? null,
       run: routed.contract?.id ?? null,
       created: routed.created,
     };
@@ -2517,6 +2522,41 @@ function harnessChecks(repoRoot, requested, root) {
     }
   }
 
+  if (requested.includes("dsh")) {
+    const paths = dshPaths(home);
+    const pluginExists = fs.existsSync(paths.plugin);
+    const patchRaw = fs.existsSync(paths.patch) ? readText(paths.patch, "") : "";
+    // The patch stores the plugin as a JSON string, so a Windows path is
+    // escaped there. Match the stored form first, then the plain path for a
+    // hand-written row.
+    const pluginRef = JSON.stringify(paths.plugin);
+    const entryPresent =
+      patchRaw.includes(DSH_PATCH_START) &&
+      patchRaw.includes(DSH_PATCH_ID) &&
+      (patchRaw.includes(pluginRef) || patchRaw.includes(paths.plugin));
+    add("dsh plugin file", pluginExists, paths.plugin);
+    add("dsh home patch entry", entryPresent, paths.patch);
+    if (pluginExists) {
+      add(
+        "dsh plugin current",
+        isCurrentAdapter(paths.plugin, repoRoot, "dsh"),
+        isCurrentAdapter(paths.plugin, repoRoot, "dsh")
+          ? paths.plugin
+          : `STALE ${paths.plugin}: run ratchet install --harness dsh --user --yes`,
+      );
+      const url = pathToFileURL(paths.plugin).href;
+      const probe = spawnSync(
+        process.execPath,
+        [
+          "-e",
+          `import(${JSON.stringify(url)}).then((m) => { if (m.name !== "ratchet" || !Array.isArray(m.inject) || typeof m.apply !== "function") process.exit(1) }).catch((error) => { console.error(error.message); process.exit(1) })`,
+        ],
+        { encoding: "utf8" },
+      );
+      add("dsh plugin module", probe.status === 0, (probe.stderr || "").trim() || "exports name, inject, apply");
+    }
+  }
+
   return checks;
 }
 
@@ -2583,8 +2623,15 @@ function commandDoctor(args) {
     .flatMap((value) => String(value).split(","))
     .map((value) => value.trim())
     .filter(Boolean);
-  if (requested.includes("all")) requested.push("codex", "claude");
+  if (requested.includes("all")) requested.push("codex", "claude", "dsh");
   if (requested.length) checks.push(...harnessChecks(path.join(import.meta.dirname, ".."), requested, root));
+  // Capability is a different fact from evidence: a harness whose hook cannot
+  // rewrite a bash command keeps the fence advisory even when the backend exists.
+  const fenceNames = (requested.length ? requested : Object.keys(manifest.installed ?? {}))
+    .filter((name) => ORDER.includes(name));
+  if (fenceNames.length) {
+    out(`fence: ${fenceNames.map((name) => `${name} ${fenceCapability(name)}`).join(", ")}`);
+  }
   for (const c of checks) out(`${c.ok ? "PASS" : c.hard ? "FAIL" : "WARN"}  ${c.name}  ${c.detail}`);
   process.exit(checks.some((c) => c.hard && !c.ok) ? 1 : 0);
 }
@@ -2621,10 +2668,11 @@ function adapterCopies(root, manifest) {
   const add = (name, scope, file) => {
     if (!file || !fs.existsSync(file)) return;
     const key = name === "t3" ? "opencode" : name;
-    if (key !== "opencode" && key !== "pi") return;
+    if (key !== "opencode" && key !== "pi" && key !== "dsh") return;
     const base = path.basename(file);
     if (key === "opencode" && base !== "ratchet.js") return;
     if (key === "pi" && base !== "ratchet.ts") return;
+    if (key === "dsh" && base !== "ratchet.mjs") return;
     if (!byPath.has(file)) byPath.set(file, { name: key, scope, path: file });
   };
   for (const [name, record] of Object.entries(manifest.installed ?? {})) {
@@ -2712,11 +2760,19 @@ async function commandInstall(args) {
 
   for (const name of names) {
     if (!ORDER.includes(name)) fail(`unknown harness: ${name}`);
+    if (name === "dsh" && explicit && ctx.scope === "project") {
+      fail("dsh installs once at user scope so every DSH profile and T3 Code harness gets the hook. Run: ratchet install --harness dsh --user --yes");
+    }
     // No scope flag means "converge what is already there". A harness with a
     // user copy and a project copy must not be left half-updated: the host
     // loads both, so whichever file is older shadows the fix.
     const detected = explicit ? [] : detectedScopes(name, root, ctx.home);
-    const scopes = explicit ? [ctx.scope] : detected.length ? detected : ["project"];
+    const defaultScope = name === "dsh" ? "user" : "project";
+    const scopes = explicit
+      ? [name === "dsh" ? "user" : ctx.scope]
+      : detected.length
+        ? detected
+        : [defaultScope];
     const byScope = { ...scopesOf(manifest.installed[name]) };
     const local = { ...ctx, actions: [], warnings: [] };
     for (const scope of scopes) {
@@ -2850,6 +2906,12 @@ function detectAdapters(root) {
   ]) {
     if (fs.existsSync(file) && readText(file, "").includes("ratchet")) add(name, file, "user");
   }
+  const dsh = dshPaths(home);
+  if (
+    fs.existsSync(dsh.plugin) &&
+    fs.existsSync(dsh.patch) &&
+    readText(dsh.patch, "").includes(DSH_PATCH_ID)
+  ) add("dsh", dsh.plugin, "user");
   for (const [name, dir] of [
     ["pi", path.join(home, ".pi", "agent", "extensions")],
     ["pi", path.join(root, ".pi", "extensions")],
@@ -4234,7 +4296,7 @@ const COMMAND_HELP = {
   },
   doctor: {
     summary: "Check the harness install, hooks, trust, and sandbox backend.",
-    usage: "ratchet doctor [--harness codex,claude|all]",
+    usage: "ratchet doctor [--harness codex,claude,dsh|all]",
     flags: [["--harness <list>", "verify specific adapters (comma-separated, or all)"]],
     examples: ["ratchet doctor", "ratchet doctor --harness claude"],
   },
@@ -4250,7 +4312,7 @@ const COMMAND_HELP = {
   install: {
     summary: "Install Ratchet adapters and skills for harnesses.",
     usage:
-      "ratchet install [--harness pi,claude,opencode,t3,codex] [--user|--project] [--all] [--dry-run] [--yes]",
+      "ratchet install [--harness pi,claude,opencode,t3,codex,dsh] [--user|--project] [--all] [--dry-run] [--yes]",
     flags: [
       ["--harness <list>", "adapters to install; omit to prompt in a terminal"],
       ["--user", "user-level locations only"],
@@ -4376,9 +4438,9 @@ usage:
   ratchet abandon --reason "..." [--run <id> | --session <id>]  # close a live or stranded run, or clear a stale pointer
   ratchet approve [--session <id>] --rule force-push --reason "..."  # allow one operational hard rule, on the record
   ratchet audit [--json]
-  ratchet doctor [--harness codex,claude|all]
+  ratchet doctor [--harness codex,claude,dsh|all]
   ratchet sync [--check] [--install]
-  ratchet install [--harness pi,claude,opencode,t3,codex] [--user|--project] [--all] [--dry-run] [--yes]
+  ratchet install [--harness pi,claude,opencode,t3,codex,dsh] [--user|--project] [--all] [--dry-run] [--yes]
   ratchet uninstall [--harness ...] [--dry-run]
   ratchet update [--dry-run] [--force] [--json]  # bring stale installed adapter copies up to date
   ratchet merge --branch <name> [--dry-run] [--json]  # fast-forward only when every incoming path is in the contract scope

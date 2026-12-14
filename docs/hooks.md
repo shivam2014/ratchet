@@ -17,9 +17,9 @@ harness tool dispatch
                                      git pre-commit ──→ CI required check ──→ merge blocked
 ```
 
-OpenCode 2.x, T3 Code, and Claude Code `Task` route the delegate call through
-the hook. Other harnesses still let a subagent start without the guard seeing
-the brief.
+OpenCode 2.x, T3 Code, Claude Code `Task`, and DeepSeek Harness `subagent`,
+`subagent_fork`, and `delegate_task` route the delegate call through the hook.
+Other harnesses still let a subagent start without the guard seeing the brief.
 
 ## Normalized event
 
@@ -239,6 +239,26 @@ brief block is refused with the template, so the next call carries the walls.
 
 The 2.x hook can also rewrite a bash command by assigning `event.input.command`, because the runtime executes the tool with the input returned from `execute.before`. Do this only when the decision carries `sandbox.enforced`, and reinstall the adapter after upgrading: a pre-sandbox copy ignores the rewrite and the policy silently becomes advisory.
 
+### DeepSeek Harness (DSH)
+
+DSH exposes native Cordis lifecycle events, so its adapter is a small plugin rather than a shell hook. Install it once at user scope:
+
+```bash
+ratchet install --harness dsh --user --yes
+```
+
+The installer copies `adapters/dsh/ratchet.mjs` to `~/.dsh/plugins/ratchet.mjs` and adds one managed row to `~/.dsh/cordis.patch.yml`. DSH applies that home patch to every profile, including the `acp` profile T3 Code uses for `deepseek_harness` threads, so one install covers every T3 harness that runs on DSH. Start a new DSH session or restart T3 Code to load it.
+
+| DSH event | Ratchet event | Adapter behavior |
+|---|---|---|
+| `tools/pre-execute` | `tool.before` | Maps `write`/`edit` to `write` and `bash` to `bash`; returns a deny decision on refusal. Covers MCP tools too because every tool call uses this pipeline. |
+| `tools/pre-execute` | `delegate.before` | Matches `subagent`, `subagent_fork`, and `delegate_task` (including MCP-prefixed names), runs the peer-brief guard, then sends the brief to Ratchet. |
+| `tools/post-execute` | `tool.after` | Runs post checks and attaches `additionalContexts` for the next step. |
+| `agent/pre-step` | `prompt.submit` | Injects the contract brief or routing hint on a real user prompt; skips subagents and duplicate prompts. |
+| `agent/turn-stopping` | `turn.stop` | Runs the stop gate and steers the agent with the failure reason when checks fail. |
+
+The adapter resolves the repo from each call's target, command, delegate `cwd`, or session working directory, just like the OpenCode adapter. It is a no-op outside a repo with `.ratchet/config.json`. DSH `tools/pre-execute` can only allow, deny, ask, or cancel, not rewrite arguments, so the optional bash write fence stays advisory here; `sandbox.required: true` turns that into a denial instead of a silent skip. `ratchet doctor --harness dsh` checks the plugin file, home patch row, adapter freshness, and module exports.
+
 ### Codex
 
 Codex 0.163 supports lifecycle hooks for `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, and `Stop`. `PreToolUse` covers `Bash`, `apply_patch`, MCP tools, and other local function tools. Hosted tools such as web search do not use the hook path. Hooks require a trust review, or `--dangerously-bypass-hook-trust` for automation.
@@ -330,7 +350,7 @@ Sees:
 - the tool name and arguments,
 - the cwd and session id,
 - the agent id when the harness provides one,
-- a delegate brief, where the harness sends `delegate.before` (OpenCode 2.x, T3 Code, Claude Code `Task`).
+- a delegate brief, where the harness sends `delegate.before` (OpenCode 2.x, T3 Code, Claude Code `Task`, DeepSeek Harness `subagent`/`delegate_task`).
 
 Does not see:
 
