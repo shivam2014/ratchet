@@ -58,3 +58,25 @@ test("fsx: slug and timestampId", () => {
   assert.equal(slug("Create ONLY src/inside.txt!"), "create-only-src-inside-txt");
   assert.match(timestampId(new Date(2026, 0, 2, 3, 4, 5)), /^20260102-030405$/);
 });
+
+test("fsx: writeJson retries a transient rename failure", (t) => {
+  const root = temp(t);
+  const file = path.join(root, "data", "x.json");
+  const original = fs.renameSync;
+  let calls = 0;
+  fs.renameSync = (from, to) => {
+    calls += 1;
+    if (calls <= 2) {
+      const error = new Error("destination busy");
+      error.code = "EPERM";
+      throw error;
+    }
+    return original(from, to);
+  };
+  t.after(() => {
+    fs.renameSync = original;
+  });
+  writeJson(file, { fresh: 2 });
+  assert.equal(calls, 3);
+  assert.deepEqual(readJson(file), { fresh: 2 });
+});
