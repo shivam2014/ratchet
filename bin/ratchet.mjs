@@ -629,28 +629,30 @@ function commandTaskBind(root, args, sessionId) {
   if (!sessionId) fail("task bind needs --session <child-id>");
   const runId = flagValue(args, "run");
   const leadArg = flagValue(args, "lead");
-  let contract = null;
-  if (runId) {
-    contract = loadRun(root, runId);
-    if (!contract) fail(`no run ${runId}`);
-  } else if (leadArg) {
-    const found = loadRunForSession(root, leadArg);
-    contract = found && contractSessions(found).includes(leadArg) ? found : null;
-    if (!contract) fail(`no contract is bound to lead session ${leadArg}`);
-  } else {
-    contract = loadRun(root);
-    if (contract && runFinished(root, contract.id)) contract = null;
-  }
-  if (!contract) {
-    fail("No active task contract to bind. Pass --run <id> or --lead <session-id>, or start one first.");
-  }
-  if (runFinished(root, contract.id)) fail(`run ${contract.id} is already closed`);
 
-  // Five delegates can bind at once. Re-read and mutate under one lock so the
-  // last writer cannot erase another worker's alias.
+  // Five delegates can bind at once. Resolve, validate and write under one lock
+  // so the last writer cannot erase an alias and no Windows reader has the
+  // contract open while another process renames it.
   const bound = withStateLock(root, () => {
+    let contract = null;
+    if (runId) {
+      contract = loadRun(root, runId);
+      if (!contract) return { error: `no run ${runId}` };
+    } else if (leadArg) {
+      const found = loadRunForSession(root, leadArg);
+      contract = found && contractSessions(found).includes(leadArg) ? found : null;
+      if (!contract) return { error: `no contract is bound to lead session ${leadArg}` };
+    } else {
+      contract = loadRun(root);
+      if (contract && runFinished(root, contract.id)) contract = null;
+    }
+    if (!contract) {
+      return { error: "No active task contract to bind. Pass --run <id> or --lead <session-id>, or start one first." };
+    }
+    if (runFinished(root, contract.id)) return { error: `run ${contract.id} is already closed` };
+
     const fresh = loadRun(root, contract.id);
-    if (!fresh || runFinished(root, fresh.id)) return { closed: true };
+    if (!fresh || runFinished(root, fresh.id)) return { closed: true, id: contract.id };
     if (contractSessions(fresh).includes(sessionId)) return { already: true, contract: fresh };
 
     // A session belongs to one boundary. Moving it silently would let a worker
@@ -667,7 +669,8 @@ function commandTaskBind(root, args, sessionId) {
     return { contract: fresh };
   });
 
-  if (bound.closed) fail(`run ${contract.id} is already closed`);
+  if (bound.error) fail(bound.error);
+  if (bound.closed) fail(`run ${bound.id} is already closed`);
   if (bound.already) {
     out(`already bound: ${sessionId} -> ${bound.contract.id}`);
     return;
@@ -681,7 +684,7 @@ function commandTaskBind(root, args, sessionId) {
       ].join("\n"),
     );
   }
-  contract = bound.contract;
+  const contract = bound.contract;
   out(`BOUND  ${sessionId}`);
   out(`contract: ${contract.id}  (${contract.goal})`);
   out(`scope:    ${contract.scope.join(", ") || "(none)"}`);
