@@ -218,13 +218,15 @@ test("deploy: done after a fast-forward of a covered branch needs no exception",
   assert.equal(ratchet(dir, ["init"]).status, 0);
   git(dir, ["add", ".ratchet"]);
   git(dir, ["commit", "-qm", "ratchet config"]);
+  const base = spawnSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: dir, encoding: "utf8" }).stdout.trim();
 
   // A branch committed and checked under its own closed contract.
   git(dir, ["checkout", "-qb", "feature"]);
   fs.writeFileSync(path.join(dir, "feature.txt"), "one\n");
   git(dir, ["add", "feature.txt"]);
   git(dir, ["commit", "-qm", "feature work"]);
-  git(dir, ["checkout", "-q", "main"]);
+  const back = git(dir, ["checkout", "-q", base]);
+  assert.equal(back.status, 0, back.stderr);
 
   const start = ratchet(dir, [
     "task", "start", "--role", "deploy", "--goal", "ship the feature", "--verify", "node --version",
