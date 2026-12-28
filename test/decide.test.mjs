@@ -523,6 +523,13 @@ test("decide: idle and inline denials use repo-fit, language-neutral examples", 
   assert.doesNotMatch(inline.reason, /probe\.py/);
 });
 
+test("decide: an idle inline payload points at the temp probe file", (t) => {
+  const root = emptyRepo(t);
+  const denied = decide(root, event("bash", { command: 'node -e "console.log(1)"' }));
+  assert.equal(denied.allow, false);
+  assert.match(fixLine(denied), /^write the code to .*ratchet-probe and run that file$/);
+});
+
 test("decide: a multi-line detail stays indented and a quoted command stays readable", (t) => {
   const root = emptyRepo(t);
   const idle = decide(root, event("write", { path: "lib/a.ts" }));

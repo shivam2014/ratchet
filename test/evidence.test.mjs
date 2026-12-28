@@ -236,3 +236,28 @@ test("evidence: delegate rows are counted apart from writes", (t) => {
   assert.equal(result.guard.delegates.openNone, 1);
   assert.equal(result.guard.delegates.resumes, 0);
 });
+
+test("evidence: a session contract's unobserved refusal names --session", (t) => {
+  const root = dir(t, "ratchet-evidence-hint-");
+  spawnSync("git", ["init", "-q"], { cwd: root });
+  fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "hint", private: true }));
+  spawnSync("git", ["add", "-A"], { cwd: root });
+  spawnSync(
+    "git",
+    ["-c", "user.email=test@example.com", "-c", "user.name=test", "-c", "commit.gpgsign=false", "commit", "-qm", "base"],
+    { cwd: root },
+  );
+  assert.equal(ratchet(root, ["init"]).status, 0);
+  const started = ratchet(root, [
+    "task", "start", "--session", "ev-1", "--role", "coder", "--goal", "hint",
+    "--scope", "notes/**", "--verify", "node --version",
+  ]);
+  assert.equal(started.status, 0, started.stderr);
+
+  fs.mkdirSync(path.join(root, "notes"));
+  fs.writeFileSync(path.join(root, "notes", "a.md"), "a\n");
+  assert.equal(ratchet(root, ["check", "--session", "ev-1"]).status, 0);
+  const refused = ratchet(root, ["done", "--session", "ev-1"]);
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /ratchet done --session ev-1 --allow-unobserved "why"/);
+});

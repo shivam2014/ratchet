@@ -212,3 +212,28 @@ test("deploy: a coder contract refuses a push with out-of-scope changes", (t) =>
   assert.match(denied.stderr, /outside scope/);
   assert.match(denied.stderr, /README\.md/);
 });
+
+test("deploy: done after a fast-forward of a covered branch needs no exception", (t) => {
+  const dir = repo(t);
+  assert.equal(ratchet(dir, ["init"]).status, 0);
+  git(dir, ["add", ".ratchet"]);
+  git(dir, ["commit", "-qm", "ratchet config"]);
+
+  // A branch committed and checked under its own closed contract.
+  git(dir, ["checkout", "-qb", "feature"]);
+  fs.writeFileSync(path.join(dir, "feature.txt"), "one\n");
+  git(dir, ["add", "feature.txt"]);
+  git(dir, ["commit", "-qm", "feature work"]);
+  git(dir, ["checkout", "-q", "main"]);
+
+  const start = ratchet(dir, [
+    "task", "start", "--role", "deploy", "--goal", "ship the feature", "--verify", "node --version",
+  ]);
+  assert.equal(start.status, 0, start.stderr);
+  git(dir, ["merge", "--ff-only", "feature"]);
+
+  assert.equal(ratchet(dir, ["check"]).status, 0);
+  const done = ratchet(dir, ["done"]);
+  assert.equal(done.status, 0, done.stderr);
+  assert.match(done.stdout, /changed: 1 path\(s\)/);
+});

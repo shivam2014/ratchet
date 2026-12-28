@@ -1783,7 +1783,9 @@ function commandDone(args) {
   // Git is the authority for what changed. A shell write the classifier never
   // saw, or one hidden inside an interpreter, still has to land in scope.
   const changed = taskChanges(root, contract);
-  const outside = taskScopeViolations(root, contract);
+  // A deploy contract has no write scope by construction. Its commit range is
+  // the content being deployed, not edits that could fall outside a scope.
+  const outside = contract.role === "deploy" ? [] : taskScopeViolations(root, contract);
   if (outside.length) {
     fail(
       [
@@ -1825,7 +1827,10 @@ function commandDone(args) {
     ? ["Scripts that can write without a resolved path:", ...unresolved.map((c) => `  ${c}`)]
     : [];
   let unobservedReason = null;
-  if (!contract.readOnly) {
+  // A deploy contract only ships commits; it cannot write files, and the clean
+  // tree check already refused any uncommitted change. The merged paths are the
+  // deploy's content, not unobserved edits.
+  if (!contract.readOnly && contract.role !== "deploy") {
     if (!gitKnown && state.writes === 0) {
       fail(
         [
@@ -1839,6 +1844,8 @@ function commandDone(args) {
     if (gitKnown && unobserved.length) {
       unobservedReason = flagValue(args, "allow-unobserved");
       if (!unobservedReason) {
+        const lead = String(contract.session_id ?? "").trim();
+        const acceptHint = `or accept them on the record: ratchet done${lead ? ` --session ${lead}` : ""} --allow-unobserved "why"`;
         if (state.writes === 0) {
           fail(
             [
@@ -1846,7 +1853,7 @@ function commandDone(args) {
               ...unobserved.slice(0, 20).map((p) => `  ${p}`),
               ...unresolvedBlock,
               "These edits happened outside this contract. Start a contract that owns them, revert them,",
-              'or accept them on the record: ratchet done --allow-unobserved "why"',
+              acceptHint,
             ].join("\n"),
           );
         }
@@ -1856,7 +1863,7 @@ function commandDone(args) {
             ...unobserved.slice(0, 20).map((p) => `  ${p}`),
             ...unresolvedBlock,
             "These edits happened outside this contract. Start a contract that owns them, revert them,",
-            'or accept them on the record: ratchet done --allow-unobserved "why"',
+            acceptHint,
           ].join("\n"),
         );
       }
